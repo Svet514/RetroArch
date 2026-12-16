@@ -1,4 +1,4 @@
-name: Build Native VR5-GLES2 RetroArch v1.9.7 for LeapsterGS (Zero-Copy VMEM -> VFP /dev/fb0)
+name: Build Native VR5-GLES2 RetroArch v1.9.7 v4 for LeapsterGS (GLSL Stock Shaders + TTY-Free Evdev/Tslib Input)
 
 on:
   workflow_dispatch:
@@ -744,8 +744,9 @@ jobs:
           static bool     g_in_hw_core = false;
           static bool     g_allow_gl_ext = false;
 
-          static GLuint   g_display_fbo = 0;
-          static GLuint   g_display_tex = 0;
+          static GLuint   g_display_fbo  = 0;
+          static GLuint   g_display_tex  = 0;
+          static GLuint   g_ra_bound_fbo = 0;
           static void    *g_out_virt    = NULL;
           static uint32_t g_out_sz      = 0;
           static unsigned g_out_tpr     = 5u;
@@ -774,6 +775,7 @@ jobs:
           static void *(*p_FBU_GetMemory)(void *) = NULL;
 
           void vr5_bridge_restore_fb0(void);
+          static inline void vr5_ensure_ra_ctx_and_fbo(void);
           '''
 
           fp_decls, fp_loads, fn_defs, proc_entries = [], [], [], []
@@ -783,20 +785,97 @@ jobs:
               call_args = ", ".join(a[1] for a in args)
               proc_entries.append(f'  {{ "{name}", (void *)&{name} }},')
               if name == "glBindFramebuffer":
-                  fn_defs.append(f'''GL_APICALL void GL_APIENTRY glBindFramebuffer(GLenum target, GLuint framebuffer) {{
-            if (!g_in_hw_core && p_eglGetCurrentContext && p_eglMakeCurrent && g_ra_ctx) {{
-              if (p_eglGetCurrentContext() != g_ra_ctx) {{
+                  fn_defs.append(rf'''static inline void vr5_ensure_ra_ctx_and_fbo(void) {{
+            if (!g_in_hw_core && g_vr5_inited) {{
+              if (p_eglGetCurrentContext && p_eglMakeCurrent && g_ra_ctx &&
+                  p_eglGetCurrentContext() != g_ra_ctx) {{
                 p_eglMakeCurrent(g_dpy, g_surf, g_surf, g_ra_ctx);
-                vr5_bridge_restore_fb0();
               }}
+              if (g_ra_bound_fbo == 0 && g_display_fbo != 0 && real_glBindFramebuffer)
+                real_glBindFramebuffer(GL_FRAMEBUFFER, g_display_fbo);
             }}
-            if (framebuffer == 0 && !g_in_hw_core && g_display_fbo != 0)
-              framebuffer = g_display_fbo;
+          }}
+          GL_APICALL void GL_APIENTRY glBindFramebuffer(GLenum target, GLuint framebuffer) {{
+            if (!g_in_hw_core) {{
+              g_ra_bound_fbo = framebuffer;
+              if (p_eglGetCurrentContext && p_eglMakeCurrent && g_ra_ctx &&
+                  p_eglGetCurrentContext() != g_ra_ctx) {{
+                p_eglMakeCurrent(g_dpy, g_surf, g_surf, g_ra_ctx);
+              }}
+              if (framebuffer == 0 && g_display_fbo != 0)
+                framebuffer = g_display_fbo;
+            }}
             if (real_glBindFramebuffer)
               real_glBindFramebuffer(target, framebuffer);
           }}''')
+              elif name in ("glClear", "glViewport", "glDrawArrays", "glDrawElements"):
+                  fn_defs.append(rf'''GL_APICALL void GL_APIENTRY {name}({args_raw}) {{
+            vr5_ensure_ra_ctx_and_fbo();
+            if (real_{name}) real_{name}({call_args});
+          }}''')
+              elif name == "glShaderSource":
+                  fn_defs.append(rf'''GL_APICALL void GL_APIENTRY glShaderSource({args_raw}) {{
+            if (!real_glShaderSource || count <= 0 || !{args[2][1]}) return;
+            if (count == 1 && !{args[3][1]} && {args[2][1]}[0]) {{
+              real_glShaderSource({call_args});
+              return;
+            }}
+            size_t total = 0;
+            for (GLsizei i = 0; i < count; ++i) {{
+              const char *s = (const char *){args[2][1]}[i];
+              if (!s) continue;
+              if ({args[3][1]} && {args[3][1]}[i] >= 0) total += (size_t){args[3][1]}[i];
+              else total += strlen(s);
+            }}
+            char *merged = (char *)malloc(total + 1);
+            if (!merged) {{ real_glShaderSource({call_args}); return; }}
+            size_t pos = 0;
+            for (GLsizei i = 0; i < count; ++i) {{
+              const char *s = (const char *){args[2][1]}[i];
+              if (!s) continue;
+              size_t sl = ({args[3][1]} && {args[3][1]}[i] >= 0) ? (size_t){args[3][1]}[i] : strlen(s);
+              memcpy(merged + pos, s, sl);
+              pos += sl;
+            }}
+            merged[pos] = 0;
+            const GLchar *one = (const GLchar *)merged;
+            real_glShaderSource({args[0][1]}, 1, &one, NULL);
+            free(merged);
+          }}''')
+              elif name == "glCompileShader":
+                  fn_defs.append(rf'''GL_APICALL void GL_APIENTRY glCompileShader({args_raw}) {{
+            if (!real_glCompileShader) return;
+            real_glCompileShader({call_args});
+            if (real_glGetShaderiv && real_glGetShaderInfoLog) {{
+              GLint ok = 0;
+              real_glGetShaderiv({args[0][1]}, GL_COMPILE_STATUS, &ok);
+              if (!ok) {{
+                char logbuf[512];
+                GLsizei llen = 0;
+                logbuf[0] = 0;
+                real_glGetShaderInfoLog({args[0][1]}, sizeof(logbuf) - 1, &llen, logbuf);
+                fprintf(stderr, "[VR5-GLSL] Shader %u compile error: %s\n", (unsigned){args[0][1]}, logbuf);
+              }}
+            }}
+          }}''')
+              elif name == "glLinkProgram":
+                  fn_defs.append(rf'''GL_APICALL void GL_APIENTRY glLinkProgram({args_raw}) {{
+            if (!real_glLinkProgram) return;
+            real_glLinkProgram({call_args});
+            if (real_glGetProgramiv && real_glGetProgramInfoLog) {{
+              GLint ok = 0;
+              real_glGetProgramiv({args[0][1]}, GL_LINK_STATUS, &ok);
+              if (!ok) {{
+                char logbuf[512];
+                GLsizei llen = 0;
+                logbuf[0] = 0;
+                real_glGetProgramInfoLog({args[0][1]}, sizeof(logbuf) - 1, &llen, logbuf);
+                fprintf(stderr, "[VR5-GLSL] Program %u link error: %s\n", (unsigned){args[0][1]}, logbuf);
+              }}
+            }}
+          }}''')
               elif name == "glGetString":
-                  fn_defs.append(f'''GL_APICALL const GLubyte * GL_APIENTRY glGetString(GLenum name) {{
+                  fn_defs.append(rf'''GL_APICALL const GLubyte * GL_APIENTRY glGetString(GLenum name) {{
             if (name == GL_EXTENSIONS && !g_allow_gl_ext)
               return (const GLubyte *)"";
             const GLubyte *s = real_glGetString ? real_glGetString(name) : NULL;
@@ -1380,6 +1459,10 @@ jobs:
               ("enable",  "threads"),
               ("enable",  "builtinzlib"),
               ("enable",  "rgui"),
+              ("disable", "materialui"),
+              ("disable", "xmb"),
+              ("disable", "ozone"),
+              ("disable", "shaderpipeline"),
           ]
           out = ["--host=arm-linux-gnueabi"]
           for mode, opt in wanted:
@@ -1410,6 +1493,7 @@ jobs:
               ("HAVE_VULKAN", "0"), ("HAVE_SLANG", "0"), ("HAVE_GLSLANG", "0"), ("HAVE_SPIRV_CROSS", "0"),
               ("HAVE_EGL", "0"), ("HAVE_UDEV", "0"), ("HAVE_ALSA", "1"), ("HAVE_SDL", "1"),
               ("HAVE_FREETYPE", "1"), ("HAVE_RGUI", "1"), ("HAVE_THREADS", "1"),
+              ("HAVE_MATERIALUI", "0"), ("HAVE_XMB", "0"), ("HAVE_OZONE", "0"), ("HAVE_SHADERPIPELINE", "0"),
               ("HAVE_ZLIB", "1"), ("HAVE_BUILTINZLIB", "1"), ("HAVE_RPNG", "1"), ("HAVE_NEON", "0"),
               ("ASFLAGS", "-mcpu=cortex-a9 -mfpu=vfpv3-d16 -mfloat-abi=softfp -marm -U__ARM_NEON -U__ARM_NEON__ -UHAVE_NEON"),
               ("GL_LIBS", ""),
@@ -1433,7 +1517,7 @@ jobs:
           ch += (
               "\n#undef HAVE_EGL\n#undef HAVE_UDEV\n#undef HAVE_OPENGL1\n#undef HAVE_OPENGL_CORE\n"
               "#undef HAVE_OPENGLES3\n#undef HAVE_VULKAN\n#undef HAVE_SLANG\n#undef HAVE_GLSLANG\n"
-              "#undef HAVE_SPIRV_CROSS\n#undef HAVE_NEON\n#undef __ARM_NEON__\n#undef __ARM_NEON\n"
+              "#undef HAVE_SPIRV_CROSS\n#undef HAVE_MATERIALUI\n#undef HAVE_XMB\n#undef HAVE_OZONE\n#undef HAVE_SHADERPIPELINE\n#undef HAVE_NEON\n#undef __ARM_NEON__\n#undef __ARM_NEON\n"
           )
           open("/work/ra_src/config.h", "w").write(ch)
           print("[RetroArch] Locked config.mk & config.h for VR5 GLES2 + ALSA + SDL + FreeType + RGUI")
@@ -1786,7 +1870,12 @@ jobs:
                   else:
                       body_c = f"   {vcasts}"
               elif name == "get_flags":
-                  body_c = f"   {vcasts}\n   return 0;"
+                  body_c = (
+                      f"   {vcasts}\n"
+                      "   uint32_t flags = 0;\n"
+                      "   flags |= (UINT32_C(1) << GFX_CTX_FLAGS_SHADERS_GLSL);\n"
+                      "   return flags;"
+                  )
               elif name == "bind_hw_render":
                   d_p, en_p = params[0][1], params[-1][1]
                   body_c = (
@@ -1941,15 +2030,72 @@ jobs:
                   open(mk_path, "w", encoding="utf-8").write(mk_txt)
           print("[RetroArch] Updated Makefile.common & Makefile (prepended libleap_shim.a before -lm, isolated sdl_gl_ctx.o & *neon*.o)")
 
-          # 6f. Add native libts.so.0 touchscreen RETRO_DEVICE_POINTER support to linuxraw_input.c
+          # 6f. Upgrade input/drivers/linuxraw_input.c to TTY-free /dev/input/event* (evdev) + libts.so.0 touchscreen pointer
+          #     Eliminates fatal `!isatty(0)` / `linux_terminal_disable_input()` exit when launched from GMenuNX or SSH!
           lr_in_path = os.path.join(ra_root, "input/drivers/linuxraw_input.c")
-          if os.path.exists(lr_in_path):
-              lri_orig = open(lr_in_path, "r", encoding="utf-8", errors="replace").read()
-              if "ts_setup" not in lri_orig:
-                  ts_helper = r'''
+          assert os.path.exists(lr_in_path), "Missing input/drivers/linuxraw_input.c!"
+          lri = open(lr_in_path, "r", encoding="utf-8", errors="replace").read()
+
+          def span_c_brace(src, open_brace_pos):
+              assert src[open_brace_pos] == "{"
+              depth = 1
+              p = open_brace_pos + 1
+              n = len(src)
+              while p < n and depth > 0:
+                  c = src[p]
+                  if c == "/" and p + 1 < n and src[p + 1] == "/":
+                      nl = src.find("\n", p + 2)
+                      p = n if nl < 0 else nl + 1
+                      continue
+                  if c == "/" and p + 1 < n and src[p + 1] == "*":
+                      endc = src.find("*/", p + 2)
+                      p = n if endc < 0 else endc + 2
+                      continue
+                  if c in ("\"", "'"):
+                      q = c
+                      p += 1
+                      while p < n:
+                          if src[p] == "\\":
+                              p += 2
+                              continue
+                          if src[p] == q:
+                              p += 1
+                              break
+                          p += 1
+                      continue
+                  if c == "{":
+                      depth += 1
+                  elif c == "}":
+                      depth -= 1
+                  p += 1
+              assert depth == 0, "Unbalanced C braces in linuxraw_input.c"
+              return p - 1
+
+          def replace_c_func_body(src, fn_name, new_body_fn):
+              m_fn = re.search(rf"(static\s+[^\n;{{}}]*?\b{re.escape(fn_name)}\s*\(([^)]*)\)\s*\{{)", src, re.S)
+              assert m_fn, f"Function {fn_name} not found in linuxraw_input.c!"
+              b_open = m_fn.end() - 1
+              b_close = span_c_brace(src, b_open)
+              old_body = src[b_open + 1:b_close]
+              new_body = new_body_fn(m_fn.group(2), old_body)
+              return src[:b_open + 1] + "\n" + new_body + "\n" + src[b_close:]
+
+          m_struct = re.search(r"\}\s*linuxraw_input_t\s*;", lri)
+          assert m_struct, "linuxraw_input_t typedef not found in linuxraw_input.c!"
+
+          evdev_ts_block = r"""
+          #include <dirent.h>
           #include <dlfcn.h>
+          #include <errno.h>
+          #include <fcntl.h>
+          #include <linux/input.h>
+          #include <stdio.h>
+          #include <string.h>
+          #include <strings.h>
+          #include <sys/ioctl.h>
           #include <sys/time.h>
           #include <unistd.h>
+
           #ifndef RETRO_DEVICE_POINTER
           #define RETRO_DEVICE_POINTER 6
           #endif
@@ -1958,45 +2104,130 @@ jobs:
           #define RETRO_DEVICE_ID_POINTER_Y 1
           #define RETRO_DEVICE_ID_POINTER_PRESSED 2
           #endif
+          #ifndef O_CLOEXEC
+          #define O_CLOEXEC 02000000
+          #endif
+
+          static int g_leap_ev_fds[16];
+          static int g_leap_ev_num = 0;
+
+          static void leap_evdev_close_all(void)
+          {
+             int i;
+             for (i = 0; i < g_leap_ev_num; ++i)
+             {
+                if (g_leap_ev_fds[i] >= 0)
+                   close(g_leap_ev_fds[i]);
+                g_leap_ev_fds[i] = -1;
+             }
+             g_leap_ev_num = 0;
+          }
+
+          static void leap_evdev_open_all(void)
+          {
+             int i;
+             leap_evdev_close_all();
+             for (i = 0; i < 16 && g_leap_ev_num < 16; ++i)
+             {
+                char dev_p[64];
+                char name[128];
+                unsigned long evbit = 0;
+                int fd;
+                snprintf(dev_p, sizeof(dev_p), "/dev/input/event%d", i);
+                fd = open(dev_p, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+                if (fd < 0)
+                   continue;
+                name[0] = 0;
+                (void)ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name);
+                name[sizeof(name) - 1] = 0;
+                if (strstr(name, "touchscreen") || strstr(name, "Touchscreen") ||
+                    strstr(name, "aclmtr") || strstr(name, "Accelerometer"))
+                {
+                   close(fd);
+                   continue;
+                }
+                if (ioctl(fd, EVIOCGBIT(0, sizeof(evbit)), &evbit) < 0 || !(evbit & (1UL << EV_KEY)))
+                {
+                   close(fd);
+                   continue;
+                }
+                g_leap_ev_fds[g_leap_ev_num++] = fd;
+             }
+          }
+
           struct leap_ra_tsdev;
           struct leap_ra_sample { int x; int y; unsigned int pressure; struct timeval tv; };
           static void *g_ra_ts_dl = NULL;
           static struct leap_ra_tsdev *g_ra_ts_dev = NULL;
           static int (*g_ra_ts_read)(struct leap_ra_tsdev *, struct leap_ra_sample *, int) = NULL;
+          static int (*g_ra_ts_close)(struct leap_ra_tsdev *) = NULL;
           static bool g_ra_ts_inited = false, g_ra_ts_down = false;
           static int g_ra_ts_x = 160, g_ra_ts_y = 120;
-          static void leap_ra_poll_tslib(void) {
-             if (!g_ra_ts_inited) {
-                g_ra_ts_inited = true;
-                const char *libs[3] = {"libts.so.0", "libts-0.0.so.0", "libts.so"};
-                for (int i = 0; i < 3 && !g_ra_ts_dl; ++i)
-                   g_ra_ts_dl = dlopen(libs[i], RTLD_LAZY | RTLD_LOCAL);
-                if (g_ra_ts_dl) {
-                   struct leap_ra_tsdev *(*p_setup)(const char *, int) = dlsym(g_ra_ts_dl, "ts_setup");
-                   g_ra_ts_read = dlsym(g_ra_ts_dl, "ts_read");
-                   if (p_setup && g_ra_ts_read) {
-                      g_ra_ts_dev = p_setup(NULL, 1);
-                      if (!g_ra_ts_dev && access("/dev/input/event1", R_OK) == 0)
-                         g_ra_ts_dev = p_setup("/dev/input/event1", 1);
-                   }
-                }
-             }
-             if (g_ra_ts_dev && g_ra_ts_read) {
-                struct leap_ra_sample s;
-                int guard = 0;
-                while (guard++ < 32 && g_ra_ts_read(g_ra_ts_dev, &s, 1) == 1) {
-                   if (s.pressure > 0) {
-                      g_ra_ts_x = (s.x < 0) ? 0 : (s.x > 319 ? 319 : s.x);
-                      g_ra_ts_y = (s.y < 0) ? 0 : (s.y > 239 ? 239 : s.y);
-                      g_ra_ts_down = true;
-                   } else {
-                      g_ra_ts_down = false;
-                   }
+
+          static void leap_ra_init_tslib(void)
+          {
+             int i;
+             const char *libs[3] = {"libts.so.0", "libts-0.0.so.0", "libts.so"};
+             if (g_ra_ts_inited)
+                return;
+             g_ra_ts_inited = true;
+             for (i = 0; i < 3 && !g_ra_ts_dl; ++i)
+                g_ra_ts_dl = dlopen(libs[i], RTLD_LAZY | RTLD_LOCAL);
+             if (g_ra_ts_dl)
+             {
+                struct leap_ra_tsdev *(*p_setup)(const char *, int) =
+                   (struct leap_ra_tsdev *(*)(const char *, int))dlsym(g_ra_ts_dl, "ts_setup");
+                g_ra_ts_read  = (int (*)(struct leap_ra_tsdev *, struct leap_ra_sample *, int))dlsym(g_ra_ts_dl, "ts_read");
+                g_ra_ts_close = (int (*)(struct leap_ra_tsdev *))dlsym(g_ra_ts_dl, "ts_close");
+                if (p_setup && g_ra_ts_read)
+                {
+                   g_ra_ts_dev = p_setup(NULL, 1);
+                   if (!g_ra_ts_dev && access("/dev/input/event1", R_OK) == 0)
+                      g_ra_ts_dev = p_setup("/dev/input/event1", 1);
                 }
              }
           }
-          static int16_t leap_ra_pointer_state(unsigned id) {
-             switch (id) {
+
+          static void leap_ra_close_tslib(void)
+          {
+             if (g_ra_ts_dev && g_ra_ts_close)
+                g_ra_ts_close(g_ra_ts_dev);
+             g_ra_ts_dev = NULL;
+             if (g_ra_ts_dl)
+                dlclose(g_ra_ts_dl);
+             g_ra_ts_dl = NULL;
+             g_ra_ts_read = NULL;
+             g_ra_ts_close = NULL;
+             g_ra_ts_inited = false;
+             g_ra_ts_down = false;
+          }
+
+          static void leap_ra_poll_tslib(void)
+          {
+             if (!g_ra_ts_inited)
+                leap_ra_init_tslib();
+             if (g_ra_ts_dev && g_ra_ts_read)
+             {
+                struct leap_ra_sample s;
+                int guard = 0;
+                while (guard++ < 32 && g_ra_ts_read(g_ra_ts_dev, &s, 1) == 1)
+                {
+                   if (s.pressure > 0)
+                   {
+                      g_ra_ts_x = (s.x < 0) ? 0 : (s.x > 319 ? 319 : s.x);
+                      g_ra_ts_y = (s.y < 0) ? 0 : (s.y > 239 ? 239 : s.y);
+                      g_ra_ts_down = true;
+                   }
+                   else
+                      g_ra_ts_down = false;
+                }
+             }
+          }
+
+          static int16_t leap_ra_pointer_state(unsigned id)
+          {
+             switch (id)
+             {
                 case RETRO_DEVICE_ID_POINTER_X:
                    return (int16_t)(((g_ra_ts_x * 65534) / 319) - 32767);
                 case RETRO_DEVICE_ID_POINTER_Y:
@@ -2006,32 +2237,97 @@ jobs:
              }
              return 0;
           }
-          '''
-                  lri = lri_orig
-                  m_poll0 = re.search(r"(static\s+void\s+linuxraw_input_poll\s*\([^)]*\)\s*\{)", lri, re.S)
-                  m_st0   = re.search(r"(static\s+int16_t\s+linuxraw_input_state\s*\(([^)]*)\)\s*\{)", lri, re.S)
-                  if m_poll0:
-                      ins_top = min(m_poll0.start(), m_st0.start()) if m_st0 else m_poll0.start()
-                      lri = lri[:ins_top] + ts_helper + "\n" + lri[ins_top:]
-                      m_poll = re.search(r"(static\s+void\s+linuxraw_input_poll\s*\([^)]*\)\s*\{)", lri, re.S)
-                      lri = lri[:m_poll.end()] + "\n   leap_ra_poll_tslib();" + lri[m_poll.end():]
-                      m_st_fn = re.search(r"(static\s+int16_t\s+linuxraw_input_state\s*\(([^)]*)\)\s*\{)", lri, re.S)
-                      if m_st_fn:
-                          st_args = [a.strip() for a in m_st_fn.group(2).split(",") if a.strip()]
-                          if len(st_args) >= 4:
-                              dev_var = re.search(r"([A-Za-z_]\w*)\s*$", st_args[-3]).group(1)
-                              id_var  = re.search(r"([A-Za-z_]\w*)\s*$", st_args[-1]).group(1)
-                              hook = f"\n   if ((({dev_var} & 0xff) == RETRO_DEVICE_POINTER) && g_ra_ts_dev) return leap_ra_pointer_state({id_var});"
-                              lri = lri[:m_st_fn.end()] + hook + lri[m_st_fn.end():]
-                      open(lr_in_path, "w", encoding="utf-8").write(lri)
-                      rc = subprocess.call(a9_cc_base + ["-O3", "-c", lr_in_path, "-o", "/tmp/lri_preflight.o"])
-                      if os.path.exists("/tmp/lri_preflight.o"):
-                          os.unlink("/tmp/lri_preflight.o")
-                      if rc == 0:
-                          print("[RetroArch] Added & pre-flight compiled native libts.so.0 touchscreen RETRO_DEVICE_POINTER support in linuxraw_input.c")
-                      else:
-                          open(lr_in_path, "w", encoding="utf-8").write(lri_orig)
-                          print("[RetroArch] Reverted optional linuxraw_input.c tslib patch (core tslib remains active)")
+          """
+
+          lri = lri[:m_struct.end()] + "\n" + evdev_ts_block + "\n" + lri[m_struct.end():]
+
+          def make_init_body(args_str, old_body):
+              jp_arg = re.search(r"([A-Za-z_]\w*)\s*$", args_str.strip()).group(1)
+              m_jp_init = re.search(r"linuxraw->joypad\s*=\s*[^;]+;", old_body)
+              jp_stmt = m_jp_init.group(0) if m_jp_init else f"linuxraw->joypad = input_joypad_init_driver({jp_arg}, linuxraw);"
+              return (
+                  f"   (void){jp_arg};\n"
+                  "   linuxraw_input_t *linuxraw = (linuxraw_input_t*)calloc(1, sizeof(*linuxraw));\n"
+                  "   if (!linuxraw)\n"
+                  "      return NULL;\n"
+                  "   input_keymaps_init_keyboard_lut(rarch_key_map_linux);\n"
+                  "   leap_evdev_open_all();\n"
+                  "   leap_ra_init_tslib();\n"
+                  f"   {jp_stmt}\n"
+                  "   return linuxraw;"
+              )
+
+          def make_poll_body(args_str, old_body):
+              m_da = re.search(r"([A-Za-z_]\w*)\s*$", args_str.split(",")[-1].strip())
+              d_arg = m_da.group(1) if m_da else "data"
+              m_jp_poll = re.search(r"if\s*\(\s*linuxraw->joypad\s*\)\s*[^;]+;", old_body)
+              jp_poll = m_jp_poll.group(0) if m_jp_poll else "if (linuxraw->joypad) linuxraw->joypad->poll();"
+              return (
+                  f"   linuxraw_input_t *linuxraw = (linuxraw_input_t*){d_arg};\n"
+                  "   struct input_event evs[32];\n"
+                  "   int i;\n"
+                  "   if (!linuxraw)\n"
+                  "      return;\n"
+                  "   for (i = 0; i < g_leap_ev_num; ++i)\n"
+                  "   {\n"
+                  "      ssize_t n;\n"
+                  "      while ((n = read(g_leap_ev_fds[i], evs, sizeof(evs))) >= (ssize_t)sizeof(evs[0]))\n"
+                  "      {\n"
+                  "         size_t k, cnt = (size_t)n / sizeof(evs[0]);\n"
+                  "         for (k = 0; k < cnt; ++k)\n"
+                  "         {\n"
+                  "            if (evs[k].type == EV_KEY && evs[k].code > 0 && evs[k].code < 0x80 && evs[k].code != 116)\n"
+                  "               linuxraw->state[evs[k].code] = (evs[k].value != 0);\n"
+                  "         }\n"
+                  "      }\n"
+                  "   }\n"
+                  "   leap_ra_poll_tslib();\n"
+                  f"   {jp_poll}"
+              )
+
+          def make_free_body(args_str, old_body):
+              m_da = re.search(r"([A-Za-z_]\w*)\s*$", args_str.split(",")[-1].strip())
+              d_arg = m_da.group(1) if m_da else "data"
+              m_jp_free = re.search(r"if\s*\(\s*linuxraw->joypad\s*\)\s*[^;]+;", old_body)
+              jp_free = m_jp_free.group(0) if m_jp_free else "if (linuxraw->joypad) linuxraw->joypad->destroy();"
+              return (
+                  f"   linuxraw_input_t *linuxraw = (linuxraw_input_t*){d_arg};\n"
+                  "   if (!linuxraw)\n"
+                  "      return;\n"
+                  f"   {jp_free}\n"
+                  "   leap_evdev_close_all();\n"
+                  "   leap_ra_close_tslib();\n"
+                  "   free(linuxraw);"
+              )
+
+          def make_state_body(args_str, old_body):
+              st_args = [a.strip() for a in args_str.split(",") if a.strip()]
+              assert len(st_args) >= 4, f"Unexpected linuxraw_input_state args: {args_str}"
+              dev_var = re.search(r"([A-Za-z_]\w*)\s*$", st_args[-3]).group(1)
+              id_var  = re.search(r"([A-Za-z_]\w*)\s*$", st_args[-1]).group(1)
+              hook = f"   if ((({dev_var} & 0xff) == RETRO_DEVICE_POINTER) && g_ra_ts_dev)\n      return leap_ra_pointer_state({id_var});"
+              return hook + "\n" + old_body
+
+          lri = replace_c_func_body(lri, "linuxraw_input_init",  make_init_body)
+          lri = replace_c_func_body(lri, "linuxraw_input_poll",  make_poll_body)
+          lri = replace_c_func_body(lri, "linuxraw_input_free",  make_free_body)
+          lri = replace_c_func_body(lri, "linuxraw_input_state", make_state_body)
+
+          # Advertise RETRO_DEVICE_POINTER alongside RETRO_DEVICE_JOYPAD | RETRO_DEVICE_KEYBOARD
+          lri, _ = re.subn(
+              r"\(\s*1\s*<<\s*RETRO_DEVICE_JOYPAD\s*\)\s*\|\s*\(\s*1\s*<<\s*RETRO_DEVICE_KEYBOARD\s*\)",
+              "(1 << RETRO_DEVICE_JOYPAD) | (1 << RETRO_DEVICE_KEYBOARD) | (1 << RETRO_DEVICE_POINTER)",
+              lri, count=1
+          )
+          # Remove any unused static signal handler (e.g. linuxraw_exit_signal) so -Wall stays clean
+          lri = re.sub(r"static\s+void\s+linuxraw_exit_signal\s*\([^)]*\)\s*\{[^{}]*\}", "", lri)
+
+          open(lr_in_path, "w", encoding="utf-8").write(lri)
+          subprocess.run(a9_cc_base + ["-O3"] + strict_c_errs + ["-c", lr_in_path, "-o", "/tmp/lri_preflight.o"], check=True)
+          nm_lri = subprocess.check_output(["arm-linux-gnueabi-nm", "/tmp/lri_preflight.o"]).decode("utf-8", "replace")
+          os.unlink("/tmp/lri_preflight.o")
+          assert "isatty" not in nm_lri and "linux_terminal_disable_input" not in nm_lri, f"TTY dependency remained in linuxraw_input.o:\n{nm_lri}"
+          print("[RetroArch] Upgraded & verified TTY-free evdev (/dev/input/event*) + libts.so.0 linuxraw_input.c (zero TTY/KDGKBMODE deps)")
           PY_RA_PATCH
 
           # 7. Compile & Link Full RetroArch v1.9.7 Binary
@@ -2141,6 +2437,8 @@ jobs:
             set_cfg "video_threaded" "false"
             set_cfg "video_vsync" "false"
             set_cfg "video_refresh_rate" "59.826100"
+            set_cfg "input_driver" "linuxraw"
+            set_cfg "input_joypad_driver" "linuxraw"
             echo "[CONFIG] Updated $CFG -> video_driver=\"gl\", video_context_driver=\"vr5\", 59.8261 Hz"
           fi
 
