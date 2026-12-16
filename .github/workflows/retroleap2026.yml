@@ -1,4 +1,4 @@
-name: Build Native VR5-GLES2 RetroArch v1.9.7 v5 for LeapsterGS (WinSCP Auto-Config + GLSL Stock Shaders + TTY-Free Evdev)
+name: Build Native VR5-GLES2 RetroArch v1.9.7 v6 for LeapsterGS (16bpp MLC Lock + WinSCP Auto-Config + GLSL + Evdev)
 
 on:
   workflow_dispatch:
@@ -754,11 +754,15 @@ jobs:
           static unsigned g_swap_interval = 0u;
           static unsigned g_frame_no      = 0u;
 
-          static int      g_fb0_fd      = -1;
-          static uint16_t *g_fb0_map    = NULL;
-          static size_t   g_fb0_map_len = 0;
+          static int      g_fb0_fd         = -1;
+          static uint16_t *g_fb0_map       = NULL;
+          static size_t   g_fb0_map_len    = 0;
+          static unsigned g_fb0_active_bpp = 16u;
+          static unsigned g_fb0_line_len   = 640u;
+          static bool     g_need_fb0_lock  = true;
           static struct fb_var_screeninfo g_saved_fb0_var;
-          static bool     g_have_fb0_var = false;
+          static struct fb_var_screeninfo g_game_fb0_var;
+          static bool     g_have_fb0_var   = false;
 
           static uint8_t  g_sub_lx[256];
           static uint8_t  g_sub_ly[256];
@@ -774,6 +778,7 @@ jobs:
           static void *(*p_CurrentContext)(void) = NULL;
           static void *(*p_FBU_GetMemory)(void *) = NULL;
 
+          void vr5_bridge_activate_fb0_16bpp(bool clear_pages);
           void vr5_bridge_restore_fb0(void);
           static inline void vr5_ensure_ra_ctx_and_fbo(void);
           '''
@@ -790,6 +795,7 @@ jobs:
               if (p_eglGetCurrentContext && p_eglMakeCurrent && g_ra_ctx &&
                   p_eglGetCurrentContext() != g_ra_ctx) {{
                 p_eglMakeCurrent(g_dpy, g_surf, g_surf, g_ra_ctx);
+                g_need_fb0_lock = true;
               }}
               if (g_ra_bound_fbo == 0 && g_display_fbo != 0 && real_glBindFramebuffer)
                 real_glBindFramebuffer(GL_FRAMEBUFFER, g_display_fbo);
@@ -801,6 +807,7 @@ jobs:
               if (p_eglGetCurrentContext && p_eglMakeCurrent && g_ra_ctx &&
                   p_eglGetCurrentContext() != g_ra_ctx) {{
                 p_eglMakeCurrent(g_dpy, g_surf, g_surf, g_ra_ctx);
+                g_need_fb0_lock = true;
               }}
               if (framebuffer == 0 && g_display_fbo != 0)
                 framebuffer = g_display_fbo;
@@ -975,18 +982,105 @@ jobs:
             }
           }
 
-          /* Blanks fb1 (32bpp Grp3D) & fb2, unblanks fb0 (16bpp RGB565), matching /usr/bin/respawn_menu.sh */
-          void vr5_bridge_restore_fb0(void) {
+          static void vr5_blank_overlay_fbs(void) {
+            int fd1 = open("/dev/fb1", O_RDWR);
+            if (fd1 >= 0) {
+              (void)ioctl(fd1, FBIOBLANK, FB_BLANK_POWERDOWN);
+              close(fd1);
+            }
+            int fd2 = open("/dev/fb2", O_RDWR);
+            if (fd2 >= 0) {
+              (void)ioctl(fd2, FBIOBLANK, FB_BLANK_POWERDOWN);
+              close(fd2);
+            }
             vr5_sysfs_write("/sys/devices/platform/lf2000-fb.0/graphics/fb1/blank", "1\n");
             vr5_sysfs_write("/sys/devices/platform/lf2000-fb.0/graphics/fb2/blank", "1\n");
             vr5_sysfs_write("/sys/devices/platform/lf2000-fb.0/graphics/fb0/blank", "0\n");
+          }
+
+          /* Forces LF2000 MLC Layer 0 (/dev/fb0) into 320x240 16bpp RGB565 (stride=640) during RetroArch run.
+             Uses a yres_virtual 240->480 toggle so Linux fb_set_var always executes lf2000fb_set_par in hardware
+             even after libvr5.so reprogrammed the shared MLC via /dev/fb1 (32bpp stride=1280) or GMenuNX left 32bpp. */
+          void vr5_bridge_activate_fb0_16bpp(bool clear_pages) {
+            vr5_blank_overlay_fbs();
+            int fd = (g_fb0_fd >= 0) ? g_fb0_fd : open("/dev/fb0", O_RDWR);
+            if (fd < 0) return;
+
+            struct fb_var_screeninfo v16;
+            if (g_have_fb0_var) {
+              v16 = g_saved_fb0_var;
+            } else {
+              memset(&v16, 0, sizeof(v16));
+              (void)ioctl(fd, FBIOGET_VSCREENINFO, &v16);
+            }
+            v16.xres           = 320;
+            v16.yres           = 240;
+            v16.xres_virtual   = 320;
+            v16.yres_virtual   = 480;
+            v16.xoffset        = 0;
+            v16.yoffset        = 0;
+            v16.bits_per_pixel = 16;
+            v16.grayscale      = 0;
+            v16.nonstd         = 0;
+            v16.red.offset     = 11; v16.red.length    = 5; v16.red.msb_right    = 0;
+            v16.green.offset   = 5;  v16.green.length  = 6; v16.green.msb_right  = 0;
+            v16.blue.offset    = 0;  v16.blue.length   = 5; v16.blue.msb_right   = 0;
+            v16.transp.offset  = 0;  v16.transp.length = 0; v16.transp.msb_right = 0;
+            v16.activate       = FB_ACTIVATE_NOW | FB_ACTIVATE_FORCE;
+
+            struct fb_var_screeninfo v_kick = v16;
+            v_kick.yres_virtual = 240;
+            (void)ioctl(fd, FBIOPUT_VSCREENINFO, &v_kick);
+            if (ioctl(fd, FBIOPUT_VSCREENINFO, &v16) != 0) {
+              v16.yres_virtual = 240;
+              (void)ioctl(fd, FBIOPUT_VSCREENINFO, &v16);
+            }
+            (void)ioctl(fd, FBIOBLANK, FB_BLANK_UNBLANK);
+            (void)ioctl(fd, FBIOPAN_DISPLAY, &v16);
+            vr5_sysfs_write("/sys/devices/platform/lf2000-fb.0/graphics/fb1/blank", "1\n");
+            vr5_sysfs_write("/sys/devices/platform/lf2000-fb.0/graphics/fb0/blank", "0\n");
+
+            g_game_fb0_var = v16;
+            struct fb_var_screeninfo cur_v;
+            struct fb_fix_screeninfo cur_f;
+            if (ioctl(fd, FBIOGET_VSCREENINFO, &cur_v) == 0 && cur_v.bits_per_pixel > 0) {
+              g_fb0_active_bpp = cur_v.bits_per_pixel;
+              g_game_fb0_var   = cur_v;
+            }
+            if (ioctl(fd, FBIOGET_FSCREENINFO, &cur_f) == 0 && cur_f.line_length > 0) {
+              g_fb0_line_len = cur_f.line_length;
+            } else {
+              g_fb0_line_len = (g_fb0_active_bpp == 32u) ? 1280u : 640u;
+            }
+
+            if (clear_pages && g_fb0_map && g_fb0_map_len >= 320u * 240u * 2u) {
+              size_t clr_sz = 320u * 480u * 2u;
+              if (g_fb0_active_bpp == 32u) clr_sz = 320u * 480u * 4u;
+              if (clr_sz > g_fb0_map_len) clr_sz = g_fb0_map_len;
+              memset(g_fb0_map, 0, clr_sz);
+            }
+            g_need_fb0_lock = false;
+            if (g_fb0_fd < 0) close(fd);
+          }
+
+          /* Restores GMenuNX's exact pre-launch /dev/fb0 mode (16bpp or 32bpp) on RetroArch exit */
+          void vr5_bridge_restore_fb0(void) {
+            vr5_blank_overlay_fbs();
             if (!g_have_fb0_var) return;
             int fd = (g_fb0_fd >= 0) ? g_fb0_fd : open("/dev/fb0", O_RDWR);
             if (fd >= 0) {
+              if (g_fb0_map && g_fb0_map_len >= 320u * 240u * 2u) {
+                size_t clr_sz = 320u * 480u * 4u;
+                if (clr_sz > g_fb0_map_len) clr_sz = g_fb0_map_len;
+                memset(g_fb0_map, 0, clr_sz);
+              }
               struct fb_var_screeninfo v0 = g_saved_fb0_var;
-              v0.xoffset = 0;
-              v0.yoffset = 0;
+              v0.xoffset  = 0;
+              v0.yoffset  = 0;
               v0.activate = FB_ACTIVATE_NOW | FB_ACTIVATE_FORCE;
+              struct fb_var_screeninfo v_kick = v0;
+              v_kick.yres_virtual = (v0.yres_virtual > 240u) ? 240u : 480u;
+              (void)ioctl(fd, FBIOPUT_VSCREENINFO, &v_kick);
               (void)ioctl(fd, FBIOPUT_VSCREENINFO, &v0);
               (void)ioctl(fd, FBIOBLANK, FB_BLANK_UNBLANK);
               (void)ioctl(fd, FBIOPAN_DISPLAY, &v0);
@@ -1163,7 +1257,7 @@ jobs:
                 g_hw_ctx = p_eglCreateContext(g_dpy, g_cfg, g_ra_ctx, ca);
               }
               p_eglMakeCurrent(g_dpy, g_surf, g_surf, g_ra_ctx);
-              vr5_bridge_restore_fb0();
+              vr5_bridge_activate_fb0_16bpp(false);
               return true;
             }
             if (g_vr5_failed) return false;
@@ -1203,8 +1297,8 @@ jobs:
             }
             setenv("VR5_SHADER_CACHE_DIR", cdir, 1);
 
-            if (!cache_dir_has_bins(cdir) && g_fb0_map) {
-              vr5_bridge_restore_fb0();
+            vr5_bridge_activate_fb0_16bpp(true);
+            if (!cache_dir_has_bins(cdir) && g_fb0_map && g_fb0_active_bpp == 16u) {
               draw_cold_cache_banner_fb0(g_fb0_map);
             }
 
@@ -1293,9 +1387,6 @@ jobs:
             if (want_hw_ctx) {
               g_hw_ctx = p_eglCreateContext(g_dpy, g_cfg, g_ra_ctx, ca);
             }
-            /* Immediately blank /dev/fb1 and reclaim MLC Layer 1 for 16bpp /dev/fb0! */
-            vr5_bridge_restore_fb0();
-
             real_glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
             real_glPixelStorei(GL_PACK_ALIGNMENT, 2);
             real_glGenTextures(1, &g_display_tex);
@@ -1320,35 +1411,54 @@ jobs:
             real_glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
             real_glClear(GL_COLOR_BUFFER_BIT);
             real_glEnable(GL_SCISSOR_TEST);
+            real_glScissor(2, 1,   1, 1); real_glClearColor(1.0f, 0.0f, 0.0f, 1.0f); real_glClear(GL_COLOR_BUFFER_BIT);
+            real_glScissor(5, 2,   1, 1); real_glClearColor(0.0f, 1.0f, 0.0f, 1.0f); real_glClear(GL_COLOR_BUFFER_BIT);
             real_glScissor(0, 64,  1, 1); real_glClearColor(0.0f, 0.0f, 1.0f, 1.0f); real_glClear(GL_COLOR_BUFFER_BIT);
             real_glScissor(0, 239, 1, 1); real_glClearColor(1.0f, 1.0f, 0.0f, 1.0f); real_glClear(GL_COLOR_BUFFER_BIT);
             real_glDisable(GL_SCISSOR_TEST);
             real_glFinish();
 
+            bool morton_verified = false;
             if (query_bound_fbo_mem(&g_out_virt, &g_out_sz) && g_out_sz >= 320u * 256u * 2u) {
               const volatile uint16_t *p16 = (const volatile uint16_t *)g_out_virt;
               const uint32_t max_px = g_out_sz / 2u;
               for (unsigned tpr = 5u; tpr <= 8u; ++tpr) {
-                uint32_t i64  = vr5_morton_px_index(0u, 64u, tpr);
+                uint32_t i21  = vr5_morton_px_index(2u, 1u,   tpr);
+                uint32_t i52  = vr5_morton_px_index(5u, 2u,   tpr);
+                uint32_t i64  = vr5_morton_px_index(0u, 64u,  tpr);
                 uint32_t i239 = vr5_morton_px_index(0u, 239u, tpr);
-                if (i239 < max_px && p16[i64] == 0x001Fu && p16[i239] == 0xFFE0u) {
+                if (i239 < max_px &&
+                    p16[i21]  == 0xF800u && p16[i52]  == 0x07E0u &&
+                    p16[i64]  == 0x001Fu && p16[i239] == 0xFFE0u) {
                   g_out_tpr = tpr;
+                  morton_verified = true;
                   break;
                 }
               }
             }
+            if (!morton_verified) {
+              g_out_virt = NULL;
+              g_out_sz   = 0u;
+            }
             real_glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
             real_glClear(GL_COLOR_BUFFER_BIT);
             real_glFinish();
+
+            /* Reclaim LF2000 MLC hardware for 16bpp RGB565 /dev/fb0 AFTER first real_glFinish()! */
+            vr5_bridge_activate_fb0_16bpp(true);
 
             g_vr5_inited = true;
             return true;
           }
 
           void vr5_bridge_set_swap_interval(unsigned interval) {
+            unsigned prev = g_swap_interval;
             g_swap_interval = interval;
-            if (interval == 0u && g_have_fb0_var && g_fb0_fd >= 0) {
-              struct fb_var_screeninfo v0 = g_saved_fb0_var;
+            if (interval == 0u && g_fb0_fd >= 0) {
+              if (prev > 0u && g_fb0_map && g_fb0_map_len >= 320u * 480u * 2u && g_fb0_active_bpp == 16u) {
+                memset(g_fb0_map + (320u * 240u), 0, 320u * 240u * 2u);
+              }
+              struct fb_var_screeninfo v0 = g_game_fb0_var;
               v0.xoffset = 0;
               v0.yoffset = 0;
               (void)ioctl(g_fb0_fd, FBIOPAN_DISPLAY, &v0);
@@ -1362,21 +1472,71 @@ jobs:
             if (p_eglMakeCurrent && target_ctx) {
               p_eglMakeCurrent(g_dpy, g_surf, g_surf, target_ctx);
             }
-            if (!enable && real_glBindFramebuffer && g_display_fbo) {
-              real_glBindFramebuffer(GL_FRAMEBUFFER, g_display_fbo);
+            if (!enable) {
+              g_need_fb0_lock = true;
+              if (real_glBindFramebuffer && g_display_fbo)
+                real_glBindFramebuffer(GL_FRAMEBUFFER, g_display_fbo);
+            }
+          }
+
+          static void vr5_blit_565_to_fb0_32bpp(uint8_t *fb_base, unsigned page, const uint16_t *src565) {
+            const size_t stride = (g_fb0_line_len >= 1280u) ? (size_t)g_fb0_line_len : 1280u;
+            uint8_t *dst_page = fb_base + (size_t)page * 240u * stride;
+            for (unsigned y = 0; y < 240u; ++y) {
+              uint32_t *d32 = (uint32_t *)(dst_page + (size_t)y * stride);
+              const uint16_t *s16 = src565 + (size_t)y * 320u;
+              for (unsigned x = 0; x < 320u; ++x) {
+                const uint32_t c = s16[x];
+                const uint32_t r5 = (c >> 11) & 0x1Fu;
+                const uint32_t g6 = (c >> 5)  & 0x3Fu;
+                const uint32_t b5 = c & 0x1Fu;
+                const uint32_t r8 = (r5 << 3) | (r5 >> 2);
+                const uint32_t g8 = (g6 << 2) | (g6 >> 4);
+                const uint32_t b8 = (b5 << 3) | (b5 >> 2);
+                d32[x] = 0xFF000000u | (r8 << 16) | (g8 << 8) | b8;
+              }
             }
           }
 
           void vr5_bridge_swap_buffers(void) {
             if (!g_vr5_inited || !g_fb0_map) return;
             if (real_glFinish) real_glFinish();
+            if (__builtin_expect(g_need_fb0_lock || g_frame_no < 2u, 0)) {
+              vr5_bridge_activate_fb0_16bpp(false);
+            }
 
-            const bool do_pan = (g_swap_interval > 0u) && (g_fb0_map_len >= 320u * 480u * 2u) && (g_fb0_fd >= 0);
+            if (__builtin_expect(g_fb0_active_bpp == 32u, 0)) {
+              static uint16_t stage16[320 * 240] __attribute__((aligned(8)));
+              const bool do_pan32 = (g_swap_interval > 0u) && (g_fb0_map_len >= 240u * 2u * (size_t)g_fb0_line_len) && (g_fb0_fd >= 0);
+              const unsigned page = do_pan32 ? (g_frame_no & 1u) : 0u;
+              ++g_frame_no;
+              if (g_out_virt && g_out_sz >= (g_out_tpr * 4u * 8192u) && (((uintptr_t)g_out_virt & 7u) == 0u)) {
+                vr5_unswizzle_320x240_morton565(stage16, g_out_virt, g_out_tpr, g_y_flip);
+              } else if (real_glReadPixels) {
+                static uint16_t tmp_rb[320 * 240];
+                real_glBindFramebuffer(GL_FRAMEBUFFER, g_display_fbo);
+                real_glReadPixels(0, 0, 320, 240, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, tmp_rb);
+                for (unsigned y = 0; y < 240u; ++y) {
+                  const unsigned sy = g_y_flip ? (239u - y) : y;
+                  memcpy(stage16 + y * 320u, tmp_rb + sy * 320u, 320u * 2u);
+                }
+              }
+              vr5_blit_565_to_fb0_32bpp((uint8_t *)g_fb0_map, page, stage16);
+              if (g_fb0_fd >= 0) {
+                struct fb_var_screeninfo vp = g_game_fb0_var;
+                vp.xoffset = 0;
+                vp.yoffset = do_pan32 ? (page * 240u) : 0u;
+                (void)ioctl(g_fb0_fd, FBIOPAN_DISPLAY, &vp);
+              }
+              return;
+            }
+
+            const bool do_pan = (g_swap_interval > 0u) && (g_fb0_map_len >= 320u * 480u * 2u) && (g_fb0_fd >= 0) && (g_game_fb0_var.yres_virtual >= 480u);
             const unsigned page = do_pan ? (g_frame_no & 1u) : 0u;
             ++g_frame_no;
-            uint16_t *dst = g_fb0_map + page * (320u * 240u);
+            uint16_t *dst = (uint16_t *)((uint8_t *)g_fb0_map + (size_t)page * 240u * (size_t)g_fb0_line_len);
 
-            if (g_out_virt && g_out_sz >= (g_out_tpr * 4u * 8192u) && (((uintptr_t)g_out_virt & 7u) == 0u)) {
+            if (g_out_virt && g_out_sz >= (g_out_tpr * 4u * 8192u) && (((uintptr_t)g_out_virt & 7u) == 0u) && g_fb0_line_len == 640u) {
               vr5_unswizzle_320x240_morton565(dst, g_out_virt, g_out_tpr, g_y_flip);
             } else if (real_glReadPixels) {
               static uint16_t tmp_rb[320 * 240];
@@ -1384,14 +1544,15 @@ jobs:
               real_glReadPixels(0, 0, 320, 240, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, tmp_rb);
               for (unsigned y = 0; y < 240u; ++y) {
                 const unsigned sy = g_y_flip ? (239u - y) : y;
-                memcpy(dst + y * 320u, tmp_rb + sy * 320u, 320u * 2u);
+                uint16_t *row_d = (uint16_t *)((uint8_t *)dst + (size_t)y * (size_t)g_fb0_line_len);
+                memcpy(row_d, tmp_rb + sy * 320u, 320u * 2u);
               }
             }
 
-            if (do_pan && g_have_fb0_var) {
-              struct fb_var_screeninfo vp = g_saved_fb0_var;
+            if (g_fb0_fd >= 0) {
+              struct fb_var_screeninfo vp = g_game_fb0_var;
               vp.xoffset = 0;
-              vp.yoffset = page * 240u;
+              vp.yoffset = do_pan ? (page * 240u) : 0u;
               (void)ioctl(g_fb0_fd, FBIOPAN_DISPLAY, &vp);
             }
           }
