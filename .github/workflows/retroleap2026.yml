@@ -1,0 +1,2188 @@
+name: Build Native VR5-GLES2 RetroArch v1.9.7 for LeapsterGS (Zero-Copy VMEM -> VFP /dev/fb0)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+concurrency:
+  group: retroarch-vr5-native-gles2-leapstergs-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build_vr5_native_retroarch:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Clone Upstream RetroArch v1.9.7 & Inspect RetroLeap Patches
+        run: |
+          rm -rf ra_src retroleap_meta out_pkg retroarch_vr5_build_audit.txt build_retroarch_vr5.log
+          mkdir -p out_pkg
+          git clone --depth 1 --branch v1.9.7 https://github.com/libretro/RetroArch.git ra_src
+          {
+            echo "=== RETROARCH & RETROLEAP UPSTREAM SOURCE AUDIT ==="
+            echo -n "libretro/RetroArch: "
+            git -C ra_src log -1 --format="%H (%ci) %s"
+          } > retroarch_vr5_build_audit.txt
+
+          RL_REPO=""
+          for url in https://github.com/DCFUKSURMOM/retroleap.git https://github.com/mac2612/retroleap.git; do
+            rm -rf retroleap_meta
+            if git clone --depth 1 --filter=blob:none --sparse "$url" retroleap_meta 2>/dev/null; then
+              RL_REPO="$url"
+              break
+            fi
+          done
+          if [ -n "$RL_REPO" ]; then
+            git -C retroleap_meta sparse-checkout set package/retroarch package/libretro/retroarch board/leapfrog 2>/dev/null || true
+            echo -n "$RL_REPO: " >> retroarch_vr5_build_audit.txt
+            git -C retroleap_meta log -1 --format="%H (%ci) %s" >> retroarch_vr5_build_audit.txt || true
+            for pf in $(find retroleap_meta/package -maxdepth 3 -name "*.patch" 2>/dev/null | sort); do
+              if git -C ra_src apply --check "$PWD/$pf" 2>/dev/null; then
+                git -C ra_src apply "$PWD/$pf"
+                echo "[RetroLeapPatch] Applied $pf" | tee -a retroarch_vr5_build_audit.txt
+              else
+                echo "[RetroLeapPatch] Skipped $pf (not applicable)" | tee -a retroarch_vr5_build_audit.txt
+              fi
+            done
+          fi
+
+      - name: Cross-Compile Native VR5-GLES2 RetroArch (Cortex-A9 VFPv3-D16 softfp, GLIBC <= 2.18)
+        run: |
+          docker run --rm -i -v "$PWD:/work" -w /work ubuntu:18.04 bash << 'DOCKER_EOF'
+          set -e -o pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates python3 make pkg-config \
+            gcc-8-arm-linux-gnueabi g++-8-arm-linux-gnueabi \
+            libc6-dev-armel-cross linux-libc-dev-armel-cross binutils-arm-linux-gnueabi \
+            libasound2-dev libsdl1.2-dev libfreetype6-dev zlib1g-dev \
+            libgles2-mesa-dev libegl1-mesa-dev
+
+          # 1. Write GLIBC 2.17/2.18 compatibility shim directly into RetroArch source tree
+          #    Guards _GNU_SOURCE and uses non-builtin __asm__ aliases so -O3 -ffast-math never recurses!
+          cat << 'SHIM_EOF' > /work/ra_src/gfx/drivers_context/leap_glibc218_shim.c
+          #ifndef _GNU_SOURCE
+          #define _GNU_SOURCE 1
+          #endif
+          #include <errno.h>
+          #include <fcntl.h>
+          #include <stddef.h>
+          #include <stdint.h>
+          #include <stdlib.h>
+          #include <sys/types.h>
+          #include <unistd.h>
+
+          extern double leap_real_pow(double x, double y) __asm__("pow");
+          extern double leap_real_exp(double x) __asm__("exp");
+          extern double leap_real_log(double x) __asm__("log");
+
+          #define SHIM_SYM __attribute__((noinline, visibility("hidden")))
+
+          SHIM_SYM float powf(float x, float y) { return (float)leap_real_pow((double)x, (double)y); }
+          SHIM_SYM float expf(float x) { return (float)leap_real_exp((double)x); }
+          SHIM_SYM float logf(float x) { return (float)leap_real_log((double)x); }
+          SHIM_SYM float exp2f(float x) { return (float)leap_real_exp((double)x * 0.69314718055994530942); }
+          SHIM_SYM float log2f(float x) { return (float)(leap_real_log((double)x) * 1.44269504088896340736); }
+
+          SHIM_SYM void explicit_bzero(void *s, size_t n) {
+            volatile uint8_t *p = (volatile uint8_t *)s;
+            while (n--) *p++ = 0;
+            __asm__ volatile("" : : "r"(s) : "memory");
+          }
+
+          SHIM_SYM void __explicit_bzero_chk(void *s, size_t n, size_t dstlen) {
+            (void)dstlen;
+            explicit_bzero(s, n);
+          }
+
+          SHIM_SYM void *reallocarray(void *ptr, size_t nmemb, size_t size) {
+            if (size != 0 && nmemb > ((size_t)-1) / size) {
+              errno = ENOMEM;
+              return NULL;
+            }
+            return realloc(ptr, nmemb * size);
+          }
+
+          SHIM_SYM ssize_t getrandom(void *buf, size_t buflen, unsigned int flags) {
+            (void)flags;
+            int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+            if (fd < 0) return -1;
+            uint8_t *p = (uint8_t *)buf;
+            size_t left = buflen;
+            while (left > 0) {
+              ssize_t n = read(fd, p, left);
+              if (n < 0) {
+                if (errno == EINTR) continue;
+                close(fd);
+                return -1;
+              }
+              if (n == 0) break;
+              p += n;
+              left -= (size_t)n;
+            }
+            close(fd);
+            return (ssize_t)(buflen - left);
+          }
+
+          SHIM_SYM int getentropy(void *buf, size_t buflen) {
+            if (buflen > 256) {
+              errno = EIO;
+              return -1;
+            }
+            return (getrandom(buf, buflen, 0) == (ssize_t)buflen) ? 0 : -1;
+          }
+
+          SHIM_SYM int memfd_create(const char *name, unsigned int flags) {
+            (void)name;
+            char t1[] = "/dev/shm/.ra_mfd_XXXXXX", t2[] = "/tmp/.ra_mfd_XXXXXX";
+            int fd = mkstemp(t1);
+            if (fd >= 0) unlink(t1);
+            else {
+              fd = mkstemp(t2);
+              if (fd >= 0) unlink(t2);
+            }
+            if (fd >= 0 && (flags & 1u)) {
+              int fl = fcntl(fd, F_GETFD);
+              if (fl >= 0) fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
+            }
+            return fd;
+          }
+          SHIM_EOF
+
+          # 2. Build embedded libvr5_boot.so (DT_RPATH=/opt/vr5_gl/glibc_bridge) + V50 STDIN-hashing vr5_cc_wrap
+          mkdir -p /tmp/vr5_stubs
+          echo "" > /tmp/vr5_empty.c
+          for sn in libgcc_s.so.1 libm.so.6 libpthread.so.0 libdl.so.0 libEGL.so libvr5.so libGLESv2.so; do
+            arm-linux-gnueabi-gcc-8 -marm -shared -nostdlib -Wl,-soname,$sn \
+              /tmp/vr5_empty.c -o /tmp/vr5_stubs/$sn
+          done
+          arm-linux-gnueabi-gcc-8 \
+            -mcpu=cortex-a9 -mfpu=vfpv3-d16 -mfloat-abi=softfp -marm \
+            -shared -nostdlib -Wl,--no-as-needed \
+            -Wl,--disable-new-dtags,-rpath,/opt/vr5_gl/glibc_bridge:/lib:/usr/lib \
+            /tmp/vr5_empty.c -L/tmp/vr5_stubs \
+            -l:libgcc_s.so.1 -l:libm.so.6 -l:libpthread.so.0 \
+            -l:libdl.so.0 -l:libEGL.so -l:libvr5.so -l:libGLESv2.so \
+            -o /tmp/libvr5_boot.so
+          arm-linux-gnueabi-strip --strip-unneeded /tmp/libvr5_boot.so
+
+          cat << 'WRAP_EOF' > /tmp/vr5_cc_wrap.c
+          #ifndef _GNU_SOURCE
+          #define _GNU_SOURCE 1
+          #endif
+          #include <fcntl.h>
+          #include <stdint.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <sys/stat.h>
+          #include <sys/types.h>
+          #include <sys/wait.h>
+          #include <unistd.h>
+
+          static void hash_bytes(uint64_t h[2], const void *data, size_t len) {
+            const uint8_t *p = (const uint8_t *)data;
+            uint64_t h0 = h[0], h1 = h[1];
+            for (size_t i = 0; i < len; ++i) {
+              h0 ^= p[i];
+              h0 *= 1099511628211ULL;
+              h1 = (h1 ^ p[i]) * 0x9E3779B97F4A7C15ULL;
+              h1 ^= (h1 >> 29);
+            }
+            h[0] = h0;
+            h[1] = h1;
+          }
+
+          static int write_all(int fd, const uint8_t *buf, size_t len) {
+            while (len > 0) {
+              ssize_t n = write(fd, buf, len);
+              if (n <= 0) return -1;
+              buf += (size_t)n;
+              len -= (size_t)n;
+            }
+            return 0;
+          }
+
+          static uint8_t *read_fd_all(int fd, size_t *out_len) {
+            *out_len = 0;
+            if (fd < 0) return NULL;
+            size_t cap = 8192, len = 0;
+            uint8_t *buf = (uint8_t *)malloc(cap);
+            if (!buf) return NULL;
+            for (;;) {
+              if (len == cap) {
+                cap *= 2;
+                if (cap > (8u << 20)) { free(buf); return NULL; }
+                uint8_t *nb = (uint8_t *)realloc(buf, cap);
+                if (!nb) { free(buf); return NULL; }
+                buf = nb;
+              }
+              ssize_t n = read(fd, buf + len, cap - len);
+              if (n < 0) { free(buf); return NULL; }
+              if (n == 0) break;
+              len += (size_t)n;
+            }
+            *out_len = len;
+            return buf;
+          }
+
+          static uint8_t *read_file_all(const char *path, size_t *out_len) {
+            *out_len = 0;
+            int fd = open(path, O_RDONLY);
+            if (fd < 0) return NULL;
+            uint8_t *b = read_fd_all(fd, out_len);
+            close(fd);
+            return b;
+          }
+
+          static void save_cache_atomic(const char *cache_path, const uint8_t *data, size_t len) {
+            if (!data || len == 0) return;
+            char tmp_p[512];
+            snprintf(tmp_p, sizeof(tmp_p), "%s.%d.tmp", cache_path, (int)getpid());
+            int fd = open(tmp_p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (fd < 0) return;
+            if (write_all(fd, data, len) == 0) {
+              close(fd);
+              if (rename(tmp_p, cache_path) == 0) return;
+            } else {
+              close(fd);
+            }
+            unlink(tmp_p);
+          }
+
+          int main(int argc, char **argv) {
+            const char *prog = strrchr(argv[0], '/');
+            prog = prog ? (prog + 1) : argv[0];
+
+            const char *real_dir = getenv("VR5_REAL_BIN_DIR");
+            if (!real_dir || !real_dir[0]) real_dir = "/opt/vr5_gl/usr/bin";
+            char real_bin[384];
+            snprintf(real_bin, sizeof(real_bin), "%s/%s", real_dir, prog);
+
+            const char *src_path = getenv("VR5_LLVM_SRC_PATH");
+            if (!src_path || !src_path[0]) src_path = "/tmp/vr5_llvm_src";
+
+            unsetenv("LD_PRELOAD");
+            const char *real_ld = getenv("VR5_REAL_LD_PATH");
+            if (!real_ld || !real_ld[0]) real_ld = "/opt/vr5_gl/lib:/opt/vr5_gl/usr/lib";
+            setenv("LD_LIBRARY_PATH", real_ld, 1);
+
+            const char *out_path = NULL;
+            int has_file_arg = 0;
+            for (int i = 1; i < argc; ++i) {
+              if (strcmp(argv[i], "-o") == 0 && (i + 1) < argc) {
+                if (strcmp(argv[i + 1], "-") != 0) out_path = argv[i + 1];
+                ++i;
+              } else if (strncmp(argv[i], "-o", 2) == 0 && argv[i][2] != '\0') {
+                out_path = argv[i] + 2;
+              } else if (argv[i][0] != '-') {
+                has_file_arg = 1;
+              }
+            }
+
+            uint64_t h[2] = { 14695981039346656037ULL, 0x6A09E667F3BCC908ULL };
+            hash_bytes(h, "VR5_V50_STDIN:", 14);
+            hash_bytes(h, prog, strlen(prog) + 1);
+            int hashed_any_input = 0;
+
+            size_t stdin_len = 0;
+            uint8_t *stdin_buf = NULL;
+            struct stat st_in0;
+            if (!has_file_arg && fstat(STDIN_FILENO, &st_in0) == 0 &&
+                (S_ISFIFO(st_in0.st_mode) || S_ISREG(st_in0.st_mode))) {
+              stdin_buf = read_fd_all(STDIN_FILENO, &stdin_len);
+              if (stdin_buf && stdin_len > 0) {
+                const uint8_t tag_in = 0xA5;
+                hash_bytes(h, &tag_in, 1);
+                hash_bytes(h, stdin_buf, stdin_len);
+                hashed_any_input = 1;
+              }
+            }
+
+            if (stdin_len == 0) {
+              size_t src_len = 0;
+              uint8_t *src_buf = read_file_all(src_path, &src_len);
+              if (src_buf && src_len > 0) {
+                hash_bytes(h, src_buf, src_len);
+                hashed_any_input = 1;
+              }
+              free(src_buf);
+            }
+
+            for (int i = 1; i < argc; ++i) {
+              hash_bytes(h, argv[i], strlen(argv[i]) + 1);
+              if (strcmp(argv[i], "-o") == 0 && (i + 1) < argc) {
+                ++i;
+                hash_bytes(h, "OUT_ARG", 7);
+                continue;
+              }
+              if (argv[i][0] != '-' && (!out_path || strcmp(argv[i], out_path) != 0) && strcmp(argv[i], src_path) != 0) {
+                struct stat st_f;
+                if (stat(argv[i], &st_f) == 0 && S_ISREG(st_f.st_mode) && st_f.st_size > 0 && st_f.st_size <= (4 << 20)) {
+                  size_t in_len = 0;
+                  uint8_t *in_buf = read_file_all(argv[i], &in_len);
+                  if (in_buf && in_len > 0) {
+                    hash_bytes(h, in_buf, in_len);
+                    hashed_any_input = 1;
+                  }
+                  free(in_buf);
+                }
+              }
+            }
+
+            const char *cache_dir = getenv("VR5_SHADER_CACHE_DIR");
+            if (!cache_dir || !cache_dir[0]) {
+              if (access("/configs/.config/retroarch", W_OK) == 0) {
+                mkdir("/configs/.config/retroarch/vr5_cache_v50", 0755);
+                cache_dir = "/configs/.config/retroarch/vr5_cache_v50";
+              } else {
+                mkdir("/tmp/vr5_ra_bin", 0755);
+                mkdir("/tmp/vr5_ra_bin/cache_v50", 0755);
+                cache_dir = "/tmp/vr5_ra_bin/cache_v50";
+              }
+            } else {
+              mkdir(cache_dir, 0755);
+            }
+
+            char cache_file[448];
+            snprintf(cache_file, sizeof(cache_file), "%s/%.32s_%016llx%016llx.bin",
+                     cache_dir, prog, (unsigned long long)h[0], (unsigned long long)h[1]);
+
+            if (hashed_any_input) {
+              size_t c_len = 0;
+              uint8_t *c_buf = read_file_all(cache_file, &c_len);
+              if (c_buf && c_len > 0) {
+                int ok = 0;
+                if (out_path) {
+                  int ofd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                  if (ofd >= 0) {
+                    if (write_all(ofd, c_buf, c_len) == 0) ok = 1;
+                    close(ofd);
+                  }
+                } else {
+                  if (write_all(STDOUT_FILENO, c_buf, c_len) == 0) ok = 1;
+                }
+                free(c_buf);
+                if (ok) {
+                  free(stdin_buf);
+                  return 0;
+                }
+              } else {
+                free(c_buf);
+              }
+            }
+
+            int child_stdin_fd = -1;
+            if (stdin_buf && stdin_len > 0) {
+              char tmp_in[128];
+              snprintf(tmp_in, sizeof(tmp_in), "/tmp/.vr5_stdin_%d.bc", (int)getpid());
+              int tfd = open(tmp_in, O_RDWR | O_CREAT | O_TRUNC, 0600);
+              if (tfd >= 0) {
+                unlink(tmp_in);
+                if (write_all(tfd, stdin_buf, stdin_len) == 0 && lseek(tfd, 0, SEEK_SET) == 0) {
+                  child_stdin_fd = tfd;
+                } else {
+                  close(tfd);
+                }
+              }
+            }
+            free(stdin_buf);
+
+            if (out_path) {
+              pid_t pid = fork();
+              if (pid < 0) { if (child_stdin_fd >= 0) close(child_stdin_fd); return 127; }
+              if (pid == 0) {
+                if (child_stdin_fd >= 0) { dup2(child_stdin_fd, STDIN_FILENO); close(child_stdin_fd); }
+                execv(real_bin, argv);
+                _exit(127);
+              }
+              if (child_stdin_fd >= 0) close(child_stdin_fd);
+              int st = 0;
+              if (waitpid(pid, &st, 0) < 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0)
+                return WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+              if (hashed_any_input) {
+                size_t out_len = 0;
+                uint8_t *out_buf = read_file_all(out_path, &out_len);
+                if (out_buf && out_len > 0) save_cache_atomic(cache_file, out_buf, out_len);
+                free(out_buf);
+              }
+              return 0;
+            } else {
+              int pfd[2];
+              if (pipe(pfd) != 0) { if (child_stdin_fd >= 0) close(child_stdin_fd); return 127; }
+              pid_t pid = fork();
+              if (pid < 0) {
+                if (child_stdin_fd >= 0) close(child_stdin_fd);
+                close(pfd[0]); close(pfd[1]);
+                return 127;
+              }
+              if (pid == 0) {
+                if (child_stdin_fd >= 0) { dup2(child_stdin_fd, STDIN_FILENO); close(child_stdin_fd); }
+                close(pfd[0]);
+                dup2(pfd[1], STDOUT_FILENO);
+                close(pfd[1]);
+                execv(real_bin, argv);
+                _exit(127);
+              }
+              if (child_stdin_fd >= 0) close(child_stdin_fd);
+              close(pfd[1]);
+              size_t cap = 8192, len = 0;
+              uint8_t *acc = (uint8_t *)malloc(cap);
+              uint8_t chunk[4096];
+              int tee_ok = (acc != NULL);
+              for (;;) {
+                ssize_t n = read(pfd[0], chunk, sizeof(chunk));
+                if (n <= 0) break;
+                if (write_all(STDOUT_FILENO, chunk, (size_t)n) != 0) tee_ok = 0;
+                if (tee_ok) {
+                  if (len + (size_t)n > cap) {
+                    cap = (len + (size_t)n) * 2;
+                    if (cap > (8u << 20)) tee_ok = 0;
+                    else {
+                      uint8_t *nb = (uint8_t *)realloc(acc, cap);
+                      if (!nb) tee_ok = 0; else acc = nb;
+                    }
+                  }
+                  if (tee_ok) { memcpy(acc + len, chunk, (size_t)n); len += (size_t)n; }
+                }
+              }
+              close(pfd[0]);
+              int st = 0;
+              if (waitpid(pid, &st, 0) < 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+                free(acc);
+                return WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+              }
+              if (hashed_any_input && tee_ok && len > 0) save_cache_atomic(cache_file, acc, len);
+              free(acc);
+              return 0;
+            }
+          }
+          WRAP_EOF
+
+          arm-linux-gnueabi-gcc-8 -std=gnu11 \
+            -mcpu=cortex-a9 -mtune=cortex-a9 -mfpu=vfpv3-d16 -mfloat-abi=softfp -marm \
+            -O2 -Wall -Wextra -Werror -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -fno-stack-protector \
+            -static-libgcc /tmp/vr5_cc_wrap.c -o /tmp/vr5_cc_wrap
+          arm-linux-gnueabi-strip --strip-unneeded /tmp/vr5_cc_wrap
+
+          # 3. Build ARM softfp sysroot (/tmp/armel_sysroot), libleap_shim.a (.symver <= 2.18), & VR5 GLES2 static bridge (libGLESv2.a)
+          python3 - << 'PY_SYSROOT'
+          import glob, os, re, shutil, subprocess
+
+          sysroot = "/tmp/armel_sysroot"
+          inc_dir = os.path.join(sysroot, "include")
+          lib_dir = os.path.join(sysroot, "lib")
+          pc_dir  = os.path.join(lib_dir, "pkgconfig")
+          bin_dir = os.path.join(sysroot, "bin")
+          os.makedirs(inc_dir, exist_ok=True)
+          os.makedirs(pc_dir, exist_ok=True)
+          os.makedirs(bin_dir, exist_ok=True)
+
+          for d in ("alsa", "SDL", "GLES2", "KHR", "EGL"):
+              src = os.path.join("/usr/include", d)
+              dst = os.path.join(inc_dir, d)
+              if os.path.exists(src) and not os.path.exists(dst):
+                  shutil.copytree(src, dst)
+          # Copy generic /usr/include/freetype2 FIRST, then arch-specific x86_64-linux-gnu/freetype2 SECOND
+          # so concrete ftconfig.h overwrites any multiarch dispatch wrapper!
+          ft_dst = os.path.join(inc_dir, "freetype2")
+          os.makedirs(ft_dst, exist_ok=True)
+          for ft_src in ("/usr/include/freetype2", "/usr/include/x86_64-linux-gnu/freetype2"):
+              if os.path.exists(ft_src):
+                  subprocess.run(["cp", "-a", ft_src + "/.", ft_dst], check=True)
+          if os.path.exists("/usr/include/ft2build.h"):
+              shutil.copy2("/usr/include/ft2build.h", os.path.join(inc_dir, "ft2build.h"))
+          elif os.path.exists(os.path.join(ft_dst, "ft2build.h")):
+              shutil.copy2(os.path.join(ft_dst, "ft2build.h"), os.path.join(inc_dir, "ft2build.h"))
+
+          # Sanitize 64-bit host pointer/long/size_t macros AND strip X11/MMX host defines in copied SDL/FreeType headers
+          for root_h, _, files_h in os.walk(inc_dir):
+              for fn_h in files_h:
+                  if fn_h.endswith(".h"):
+                      hp_h = os.path.join(root_h, fn_h)
+                      if os.path.islink(hp_h):
+                          continue
+                      ht = open(hp_h, "r", encoding="utf-8", errors="replace").read()
+                      ht_new = re.sub(r"(#\s*define\s+(?:FT_)?SIZEOF_(?:VOIDP|LONG|SIZE_T|PTRDIFF_T)\s+)8\b", r"\g<1>4", ht)
+                      if fn_h.startswith("SDL_config"):
+                          ht_new = re.sub(r"(?m)^(\s*#\s*define\s+SDL_VIDEO_DRIVER_X11\w*.*)$", r"/* \1 */", ht_new)
+                          ht_new = re.sub(r"(?m)^(\s*#\s*define\s+SDL_ASSEMBLY_ROUTINES.*)$", r"/* \1 */", ht_new)
+                      if ht_new != ht:
+                          open(hp_h, "w", encoding="utf-8").write(ht_new)
+
+          # Pre-flight verify sysroot ALSA + SDL (+ SDL_syswm.h) + FreeType2 + GLES2 headers compile cleanly on 32-bit ARM!
+          open("/tmp/sysroot_hdr_check.c", "w").write(
+              "#include <alsa/asoundlib.h>\n"
+              "#include <SDL/SDL.h>\n"
+              "#include <SDL/SDL_syswm.h>\n"
+              "#include <ft2build.h>\n"
+              "#include FT_FREETYPE_H\n"
+              "#include <GLES2/gl2.h>\n"
+              "#include <GLES2/gl2ext.h>\n"
+              "int sysroot_check_ptr_size[sizeof(void*) == 4 ? 1 : -1];\n"
+          )
+          subprocess.run([
+              "arm-linux-gnueabi-gcc-8", "-std=gnu99",
+              "-mcpu=cortex-a9", "-mfpu=vfpv3-d16", "-mfloat-abi=softfp", "-marm",
+              f"-I{inc_dir}", f"-I{inc_dir}/freetype2", f"-I{inc_dir}/SDL",
+              "-c", "/tmp/sysroot_hdr_check.c", "-o", "/tmp/sysroot_hdr_check.o"
+          ], check=True)
+          os.unlink("/tmp/sysroot_hdr_check.o")
+          print("[Sysroot] Pre-flight verified ALSA, SDL 1.2 (+ SDL_syswm.h), FreeType 2, and GLES2 headers on 32-bit ARM")
+
+          # Auto-discover ALL FUNC symbols in armel glibc 2.27 whose default @@GLIBC_2.XX is > 2.18
+          # and that possess a legacy @GLIBC_2.<=18 version, generating per-symbol .symver trampolines in libleap_shim.a
+          custom_shimmed = {
+              "powf", "expf", "logf", "exp2f", "log2f",
+              "explicit_bzero", "__explicit_bzero_chk", "reallocarray",
+              "getrandom", "getentropy", "memfd_create"
+          }
+          arm_sys_libs = []
+          for pat_l in ("libc.so.6", "libm.so.6", "libpthread.so.0", "librt.so.1", "libdl.so.2"):
+              arm_sys_libs.extend(glob.glob(f"/usr/arm-linux-gnueabi/lib/{pat_l}"))
+
+          sym_vers = {}
+          for lp in sorted(set(arm_sys_libs)):
+              out = subprocess.check_output(["arm-linux-gnueabi-readelf", "-Ws", "--dyn-syms", lp]).decode("utf-8", "replace")
+              for ln in out.splitlines():
+                  p = ln.split()
+                  if len(p) < 8 or not p[0].endswith(":"):
+                      continue
+                  st, sb, ndx, rn = p[3], p[4], p[6], p[7]
+                  if ndx == "UND" or st not in ("FUNC", "IFUNC") or sb not in ("GLOBAL", "WEAK"):
+                      continue
+                  m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)(@@?)(GLIBC_2\.(\d+)(?:\.(\d+))?)$", rn)
+                  if not m:
+                      continue
+                  sn, sep, vtag, min_s, pat_s = m.group(1), m.group(2), m.group(3), m.group(4), m.group(5)
+                  tup = (2, int(min_s), int(pat_s or 0))
+                  info = sym_vers.setdefault(sn, {"def": None, "old": []})
+                  if sep == "@@":
+                      info["def"] = (tup, vtag)
+                  if tup[1] <= 18:
+                      info["old"].append((tup, vtag))
+
+          c_symver_specs = {
+              "glob":     ("int",         "const char *p, int f, int (*e)(const char *, int), void *g", "p, f, e, g", ""),
+              "glob64":   ("int",         "const char *p, int f, int (*e)(const char *, int), void *g", "p, f, e, g", ""),
+              "fmemopen": ("void *",      "void *b, size_t s, const char *m",                           "b, s, m",    "#include <stddef.h>\n"),
+              "lgamma":   ("double",      "double x",                                                   "x",          ""),
+              "lgammaf":  ("float",       "float x",                                                    "x",          ""),
+              "lgammal":  ("long double", "long double x",                                              "x",          ""),
+          }
+          shim_objs = []
+          for sn in sorted(sym_vers):
+              if sn in custom_shimmed:
+                  continue
+              d_info = sym_vers[sn]["def"]
+              olds = sym_vers[sn]["old"]
+              if not (d_info and d_info[0][1] > 18 and olds):
+                  continue
+              vt = max(olds, key=lambda x: x[0])[1]
+              so_p = f"/tmp/leap_sv_{sn}.o"
+              if sn in c_symver_specs:
+                  sret, sargs, scall, sinc = c_symver_specs[sn]
+                  sc_p = f"/tmp/leap_sv_{sn}.c"
+                  open(sc_p, "w").write(
+                      f"{sinc}"
+                      f"extern {sret} __leap_old_{sn}({sargs});\n"
+                      f"__asm__(\".symver __leap_old_{sn}, {sn}@{vt}\");\n"
+                      f"__attribute__((noinline, visibility(\"hidden\")))\n"
+                      f"{sret} {sn}({sargs}) {{ return __leap_old_{sn}({scall}); }}\n"
+                  )
+                  subprocess.run([
+                      "arm-linux-gnueabi-gcc-8", "-std=gnu11",
+                      "-mcpu=cortex-a9", "-mfpu=vfpv3-d16", "-mfloat-abi=softfp", "-marm",
+                      "-O2", "-fPIC", "-Wall", "-Wextra", "-Werror", "-c", sc_p, "-o", so_p
+                  ], check=True)
+              else:
+                  asm_p = f"/tmp/leap_sv_{sn}.S"
+                  open(asm_p, "w").write(
+                      ".syntax unified\n"
+                      ".arm\n"
+                      f".section .text.leap_sv_{sn},\"ax\",%progbits\n"
+                      ".align 2\n"
+                      f".globl {sn}\n"
+                      f".hidden {sn}\n"
+                      f".type {sn}, %function\n"
+                      f".symver __leap_old_{sn}, {sn}@{vt}\n"
+                      f"{sn}:\n"
+                      f"    b __leap_old_{sn}\n"
+                  )
+                  subprocess.run([
+                      "arm-linux-gnueabi-gcc-8",
+                      "-mcpu=cortex-a9", "-mfpu=vfpv3-d16", "-mfloat-abi=softfp", "-marm",
+                      "-c", asm_p, "-o", so_p
+                  ], check=True)
+              shim_objs.append(so_p)
+
+          if not shim_objs:
+              open("/tmp/leap_sv_empty.c", "w").write("typedef int leap_sv_dummy_t;\n")
+              subprocess.run(["arm-linux-gnueabi-gcc-8", "-marm", "-c", "/tmp/leap_sv_empty.c", "-o", "/tmp/leap_sv_empty.o"], check=True)
+              shim_objs.append("/tmp/leap_sv_empty.o")
+          subprocess.run(["arm-linux-gnueabi-ar", "rcs", os.path.join(lib_dir, "libleap_shim.a")] + shim_objs, check=True)
+          print(f"[Sysroot] Built libleap_shim.a ({len(shim_objs)} GLIBC <= 2.18 .symver trampolines)")
+
+          def build_armel_stub(host_pattern, link_name):
+              matches = sorted(glob.glob(f"/usr/lib/x86_64-linux-gnu/{host_pattern}") + glob.glob(f"/lib/x86_64-linux-gnu/{host_pattern}"))
+              assert matches, f"Missing host library for {host_pattern}"
+              host_so = matches[0]
+              dyn = subprocess.check_output(["readelf", "-d", host_so]).decode("utf-8", "replace")
+              m_sn = re.search(r"\(SONAME\)\s+Library soname:\s+\[([^\]]+)\]", dyn)
+              soname = m_sn.group(1)
+              syms = subprocess.check_output(["readelf", "-Ws", "--dyn-syms", host_so]).decode("utf-8", "replace")
+              ver_map, funcs, objs = {}, set(), {}
+              for ln in syms.splitlines():
+                  p = ln.split()
+                  if len(p) < 8 or not p[0].endswith(":"):
+                      continue
+                  sz_s, st, sb, _, ndx, rn = p[2], p[3], p[4], p[5], p[6], p[7]
+                  if ndx == "UND" or st not in ("FUNC", "OBJECT", "IFUNC") or sb not in ("GLOBAL", "WEAK"):
+                      continue
+                  if "@@" in rn:
+                      sn, vt = rn.split("@@", 1)
+                  elif "@" in rn:
+                      continue
+                  else:
+                      sn, vt = rn, None
+                  if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", sn) or sn.startswith(("__bss", "_edata", "_end", "_init", "_fini")):
+                      continue
+                  sz = max(8, int(sz_s, 16) if sz_s.startswith("0x") else int(sz_s))
+                  if st == "OBJECT": objs[sn] = sz
+                  else: funcs.add(sn)
+                  if vt: ver_map.setdefault(vt, []).append(sn)
+
+              c_p = f"/tmp/stub_{link_name}.c"
+              with open(c_p, "w") as f:
+                  for fn in sorted(funcs): f.write(f"void {fn}(void) {{}}\n")
+                  for on, sz in sorted(objs.items()): f.write(f"char {on}[{sz}];\n")
+              out_so = os.path.join(lib_dir, soname)
+              cmd = [
+                  "arm-linux-gnueabi-gcc-8", "-mcpu=cortex-a9", "-mfpu=vfpv3-d16",
+                  "-mfloat-abi=softfp", "-marm", "-shared", "-nostdlib", "-fPIC",
+                  f"-Wl,-soname,{soname}", c_p, "-o", out_so
+              ]
+              if ver_map:
+                  m_p = f"/tmp/stub_{link_name}.map"
+                  with open(m_p, "w") as f:
+                      for vt, sl in sorted(ver_map.items()):
+                          f.write(f"{vt} {{ global: " + "; ".join(sorted(set(sl))) + "; };\n")
+                  cmd.append(f"-Wl,--version-script,{m_p}")
+              subprocess.run(cmd, check=True)
+              link_p = os.path.join(lib_dir, f"lib{link_name}.so")
+              if link_p != out_so:
+                  if os.path.exists(link_p): os.unlink(link_p)
+                  os.symlink(soname, link_p)
+              print(f"[Sysroot] Built {soname} -> lib{link_name}.so ({len(funcs)} funcs, {len(ver_map)} verdefs)")
+
+          build_armel_stub("libasound.so.2*", "asound")
+          build_armel_stub("libSDL-1.2.so.0*", "SDL")
+          build_armel_stub("libfreetype.so.6*", "freetype")
+
+          b_boot = open("/tmp/libvr5_boot.so", "rb").read()
+          b_wrap = open("/tmp/vr5_cc_wrap", "rb").read()
+          open("/tmp/vr5_boot_blob.h", "w").write(
+              f"static const unsigned char kVr5BootSo[{len(b_boot)}] __attribute__((aligned(4))) = {{"
+              + ",".join(f"0x{b:02x}" for b in b_boot) + "};\n"
+              f"static const unsigned char kVr5CcWrap[{len(b_wrap)}] __attribute__((aligned(4))) = {{"
+              + ",".join(f"0x{b:02x}" for b in b_wrap) + "};\n"
+          )
+
+          gl2_txt = open("/usr/include/GLES2/gl2.h", "r", encoding="utf-8").read()
+          proto_re = re.compile(r"GL_APICALL\s+([^;()]+?)\s*GL_APIENTRY\s+(gl[A-Za-z0-9_]+)\s*\(([^)]*)\)\s*;", re.S)
+          protos = []
+          for m in proto_re.finditer(gl2_txt):
+              ret = " ".join(m.group(1).strip().split())
+              name = m.group(2).strip()
+              args_raw = " ".join(m.group(3).strip().split())
+              if args_raw == "void" or not args_raw:
+                  args = []
+              else:
+                  args = []
+                  for idx, part in enumerate(args_raw.split(",")):
+                      p = part.strip()
+                      ma = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[\s*\])?$", p)
+                      args.append((p, ma.group(1) if ma else f"a{idx}"))
+              protos.append((ret, name, args_raw, args))
+          proto_names = {p[1] for p in protos}
+          assert "glGetString" in proto_names and "glBindFramebuffer" in proto_names, f"Missing glGetString/glBindFramebuffer in {len(protos)} parsed protos!"
+          assert len(protos) >= 142, f"Expected >=142 GLES2 functions (including glGetString), got {len(protos)}"
+
+          bridge_hdr = r'''#ifndef _GNU_SOURCE
+          #define _GNU_SOURCE 1
+          #endif
+          #include <GLES2/gl2.h>
+          #include <dirent.h>
+          #include <dlfcn.h>
+          #include <fcntl.h>
+          #include <linux/fb.h>
+          #include <pthread.h>
+          #include <stdbool.h>
+          #include <stdint.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <sys/ioctl.h>
+          #include <sys/mman.h>
+          #include <sys/stat.h>
+          #include <unistd.h>
+          #include "vr5_boot_blob.h"
+
+          #define V_EGL_WINDOW_BIT             0x0004
+          #define V_EGL_OPENGL_ES2_BIT         0x0004
+          #define V_EGL_SURFACE_TYPE           0x3033
+          #define V_EGL_NONE                   0x3038
+          #define V_EGL_RENDERABLE_TYPE        0x3040
+          #define V_EGL_CONTEXT_CLIENT_VERSION 0x3098
+          #define V_EGL_OPENGL_ES_API          0x30A0
+
+          static bool     g_vr5_inited = false;
+          static bool     g_vr5_failed = false;
+          static void    *g_h_boot = NULL, *g_h_egl = NULL, *g_h_vr5 = NULL, *g_h_gles = NULL;
+          static void    *g_dpy = NULL, *g_cfg = NULL, *g_surf = NULL, *g_ra_ctx = NULL, *g_hw_ctx = NULL;
+          static bool     g_in_hw_core = false;
+          static bool     g_allow_gl_ext = false;
+
+          static GLuint   g_display_fbo = 0;
+          static GLuint   g_display_tex = 0;
+          static void    *g_out_virt    = NULL;
+          static uint32_t g_out_sz      = 0;
+          static unsigned g_out_tpr     = 5u;
+          static int      g_y_flip      = 1;
+          static unsigned g_swap_interval = 0u;
+          static unsigned g_frame_no      = 0u;
+
+          static int      g_fb0_fd      = -1;
+          static uint16_t *g_fb0_map    = NULL;
+          static size_t   g_fb0_map_len = 0;
+          static struct fb_var_screeninfo g_saved_fb0_var;
+          static bool     g_have_fb0_var = false;
+
+          static uint8_t  g_sub_lx[256];
+          static uint8_t  g_sub_ly[256];
+
+          static void *(*p_eglGetDisplay)(void *) = NULL;
+          static unsigned (*p_eglInitialize)(void *, int *, int *) = NULL;
+          static unsigned (*p_eglBindAPI)(unsigned) = NULL;
+          static unsigned (*p_eglChooseConfig)(void *, const int *, void **, int, int *) = NULL;
+          static void *(*p_eglCreateWindowSurface)(void *, void *, void *, const int *) = NULL;
+          static void *(*p_eglCreateContext)(void *, void *, void *, const int *) = NULL;
+          static unsigned (*p_eglMakeCurrent)(void *, void *, void *, void *) = NULL;
+          static void *(*p_eglGetCurrentContext)(void) = NULL;
+          static void *(*p_CurrentContext)(void) = NULL;
+          static void *(*p_FBU_GetMemory)(void *) = NULL;
+
+          void vr5_bridge_restore_fb0(void);
+          '''
+
+          fp_decls, fp_loads, fn_defs, proc_entries = [], [], [], []
+          for ret, name, args_raw, args in protos:
+              fp_decls.append(f"static {ret} (*real_{name})({args_raw}) = NULL;")
+              fp_loads.append(f'  real_{name} = vr5_sym(g_h_gles, "{name}");')
+              call_args = ", ".join(a[1] for a in args)
+              proc_entries.append(f'  {{ "{name}", (void *)&{name} }},')
+              if name == "glBindFramebuffer":
+                  fn_defs.append(f'''GL_APICALL void GL_APIENTRY glBindFramebuffer(GLenum target, GLuint framebuffer) {{
+            if (!g_in_hw_core && p_eglGetCurrentContext && p_eglMakeCurrent && g_ra_ctx) {{
+              if (p_eglGetCurrentContext() != g_ra_ctx) {{
+                p_eglMakeCurrent(g_dpy, g_surf, g_surf, g_ra_ctx);
+                vr5_bridge_restore_fb0();
+              }}
+            }}
+            if (framebuffer == 0 && !g_in_hw_core && g_display_fbo != 0)
+              framebuffer = g_display_fbo;
+            if (real_glBindFramebuffer)
+              real_glBindFramebuffer(target, framebuffer);
+          }}''')
+              elif name == "glGetString":
+                  fn_defs.append(f'''GL_APICALL const GLubyte * GL_APIENTRY glGetString(GLenum name) {{
+            if (name == GL_EXTENSIONS && !g_allow_gl_ext)
+              return (const GLubyte *)"";
+            const GLubyte *s = real_glGetString ? real_glGetString(name) : NULL;
+            return s ? s : (const GLubyte *)"";
+          }}''')
+              else:
+                  if ret == "void":
+                      fn_defs.append(f"GL_APICALL void GL_APIENTRY {name}({args_raw}) {{ if (real_{name}) real_{name}({call_args}); }}")
+                  else:
+                      fn_defs.append(f"GL_APICALL {ret} GL_APIENTRY {name}({args_raw}) {{ return real_{name} ? real_{name}({call_args}) : ({ret})0; }}")
+
+          bridge_body = r'''
+          static void *vr5_sym(void *h, const char *name) {
+            void *p = h ? dlsym(h, name) : NULL;
+            if (!p && g_h_boot) p = dlsym(g_h_boot, name);
+            if (!p) p = dlsym(RTLD_DEFAULT, name);
+            return p;
+          }
+
+          static void vr5_sysfs_write(const char *path, const char *val) {
+            int fd = open(path, O_WRONLY);
+            if (fd >= 0) {
+              ssize_t wr = write(fd, val, strlen(val));
+              (void)wr;
+              close(fd);
+            }
+          }
+
+          static void init_morton_lut(void) {
+            for (unsigned s = 0; s < 256u; ++s) {
+              unsigned bx = 0, by = 0;
+              for (unsigned b = 0; b < 4u; ++b) {
+                bx |= ((s >> (2u * b)) & 1u) << b;
+                by |= ((s >> (2u * b + 1u)) & 1u) << b;
+              }
+              g_sub_lx[s] = (uint8_t)(bx << 2);
+              g_sub_ly[s] = (uint8_t)(by << 2);
+            }
+          }
+
+          static uint32_t vr5_morton_px_index(uint32_t x, uint32_t y, uint32_t tpr) {
+            const uint32_t macro = (y >> 6) * tpr + (x >> 6);
+            uint32_t m = 0;
+            for (uint32_t b = 0; b < 6u; ++b) {
+              m |= (((x & 63u) >> b) & 1u) << (2u * b);
+              m |= (((y & 63u) >> b) & 1u) << (2u * b + 1u);
+            }
+            return (macro << 12) | m;
+          }
+
+          static inline void vr5_vfp_load64_io(uint32_t *dst_l1, const void *src_io) {
+          #ifdef __arm__
+            uint32_t *d = dst_l1;
+            const void *s = src_io;
+            __asm__ volatile(
+                "pld [%[s], #128]\n\t"
+                "vldmia %[s], {d0-d7}\n\t"
+                "vstmia %[d], {d0-d7}\n\t"
+                :
+                : [s] "r"(s), [d] "r"(d)
+                : "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "memory"
+            );
+          #else
+            memcpy(dst_l1, src_io, 64);
+          #endif
+          }
+
+          static void vr5_unswizzle_320x240_morton565(uint16_t *dst_linear, const void *src_io, unsigned tpr, int y_flip) {
+            const uint8_t *base_io = (const uint8_t *)src_io;
+            uint32_t w[16] __attribute__((aligned(8)));
+            for (unsigned ty = 0; ty < 4u; ++ty) {
+              const unsigned max_ly = (ty == 3u) ? 48u : 64u;
+              for (unsigned tx = 0; tx < 5u; ++tx) {
+                const uint8_t *tile_io = base_io + ((ty * tpr + tx) * 8192u);
+                for (unsigned sb = 0; sb < 256u; sb += 2u) {
+                  if (g_sub_ly[sb] >= max_ly) continue;
+                  vr5_vfp_load64_io(w, tile_io + sb * 32u);
+                  const unsigned gx  = tx * 64u + (unsigned)g_sub_lx[sb];
+                  const unsigned gy0 = ty * 64u + (unsigned)g_sub_ly[sb];
+                  if (!y_flip) {
+                    uint32_t *d0 = (uint32_t *)(dst_linear + gy0 * 320u + gx);
+                    uint32_t *d1 = d0 + 160u, *d2 = d0 + 320u, *d3 = d0 + 480u;
+                    d0[0] = w[0]; d0[1] = w[2]; d0[2] = w[8];  d0[3] = w[10];
+                    d1[0] = w[1]; d1[1] = w[3]; d1[2] = w[9];  d1[3] = w[11];
+                    d2[0] = w[4]; d2[1] = w[6]; d2[2] = w[12]; d2[3] = w[14];
+                    d3[0] = w[5]; d3[1] = w[7]; d3[2] = w[13]; d3[3] = w[15];
+                  } else {
+                    uint32_t *d0 = (uint32_t *)(dst_linear + (239u - gy0) * 320u + gx);
+                    uint32_t *d1 = d0 - 160u, *d2 = d0 - 320u, *d3 = d0 - 480u;
+                    d0[0] = w[0]; d0[1] = w[2]; d0[2] = w[8];  d0[3] = w[10];
+                    d1[0] = w[1]; d1[1] = w[3]; d1[2] = w[9];  d1[3] = w[11];
+                    d2[0] = w[4]; d2[1] = w[6]; d2[2] = w[12]; d2[3] = w[14];
+                    d3[0] = w[5]; d3[1] = w[7]; d3[2] = w[13]; d3[3] = w[15];
+                  }
+                }
+              }
+            }
+          }
+
+          /* Blanks fb1 (32bpp Grp3D) & fb2, unblanks fb0 (16bpp RGB565), matching /usr/bin/respawn_menu.sh */
+          void vr5_bridge_restore_fb0(void) {
+            vr5_sysfs_write("/sys/devices/platform/lf2000-fb.0/graphics/fb1/blank", "1\n");
+            vr5_sysfs_write("/sys/devices/platform/lf2000-fb.0/graphics/fb2/blank", "1\n");
+            vr5_sysfs_write("/sys/devices/platform/lf2000-fb.0/graphics/fb0/blank", "0\n");
+            if (!g_have_fb0_var) return;
+            int fd = (g_fb0_fd >= 0) ? g_fb0_fd : open("/dev/fb0", O_RDWR);
+            if (fd >= 0) {
+              struct fb_var_screeninfo v0 = g_saved_fb0_var;
+              v0.xoffset = 0;
+              v0.yoffset = 0;
+              v0.activate = FB_ACTIVATE_NOW | FB_ACTIVATE_FORCE;
+              (void)ioctl(fd, FBIOPUT_VSCREENINFO, &v0);
+              (void)ioctl(fd, FBIOBLANK, FB_BLANK_UNBLANK);
+              (void)ioctl(fd, FBIOPAN_DISPLAY, &v0);
+              if (g_fb0_fd < 0) close(fd);
+            }
+          }
+
+          static bool write_atomic_bin(const char *final_path, const unsigned char *data, size_t len) {
+            char tmp_p[192];
+            snprintf(tmp_p, sizeof(tmp_p), "%s.%d.tmp", final_path, (int)getpid());
+            FILE *f = fopen(tmp_p, "wb");
+            if (!f) return false;
+            size_t wr = fwrite(data, 1, len, f);
+            fclose(f);
+            if (wr != len) { unlink(tmp_p); return false; }
+            chmod(tmp_p, 0755);
+            if (rename(tmp_p, final_path) != 0) { unlink(tmp_p); return false; }
+            return true;
+          }
+
+          static bool cache_dir_has_bins(const char *dir_p) {
+            DIR *d = opendir(dir_p);
+            if (!d) return false;
+            struct dirent *de;
+            bool found = false;
+            while ((de = readdir(d)) != NULL) {
+              if (strstr(de->d_name, ".bin") != NULL) { found = true; break; }
+            }
+            closedir(d);
+            return found;
+          }
+
+          static void draw_cold_cache_banner_fb0(uint16_t *fb) {
+            if (!fb) return;
+            for (unsigned y = 0; y < 240u; ++y) {
+              uint16_t col = (y >= 108u && y < 132u) ? 0x192Au : 0x0842u;
+              for (unsigned x = 0; x < 320u; ++x) fb[y * 320u + x] = col;
+            }
+            for (unsigned x = 40u; x < 280u; ++x) {
+              fb[108u * 320u + x] = 0x07E0u;
+              fb[131u * 320u + x] = 0x07E0u;
+              for (unsigned y = 114u; y < 126u; ++y)
+                if ((x & 7u) < 5u) fb[y * 320u + x] = 0x07E0u;
+            }
+          }
+
+          static bool query_bound_fbo_mem(void **virt_out, uint32_t *sz_out) {
+            *virt_out = NULL;
+            *sz_out   = 0u;
+            if (!p_CurrentContext || !p_FBU_GetMemory) return false;
+            void *gctx = p_CurrentContext();
+            if (!gctx) return false;
+            void *fb_obj = *(void **)((uint8_t *)gctx + 0x6b8);
+            if (!fb_obj) return false;
+            void *mem_obj = p_FBU_GetMemory((uint8_t *)fb_obj + 0x2c);
+            if (!mem_obj) return false;
+            uint32_t sz   = *(uint32_t *)((uint8_t *)mem_obj + 0x1c);
+            void    *virt = *(void **)((uint8_t *)mem_obj + 0x20);
+            uint32_t phys = *(uint32_t *)((uint8_t *)mem_obj + 0x24);
+            if (!virt || sz == 0u || phys < 0x80000000u || phys >= 0x88000000u) return false;
+            *virt_out = virt;
+            *sz_out   = sz;
+            return true;
+          }
+
+          __attribute__((visibility("default"), used))
+          int leap_vr5_host_get_egl(void **out_dpy, void **out_surf, void **out_cfg, void **out_ctx) {
+            if (!g_vr5_inited) return 0;
+            if (out_dpy)  *out_dpy  = g_dpy;
+            if (out_surf) *out_surf = g_surf;
+            if (out_cfg)  *out_cfg  = g_cfg;
+            if (out_ctx)  *out_ctx  = g_ra_ctx;
+            return 1;
+          }
+
+          bool vr5_bridge_ensure_init(bool want_hw_ctx) {
+            if (g_vr5_inited) {
+              if (want_hw_ctx && !g_hw_ctx && p_eglCreateContext) {
+                const int ca[] = { V_EGL_CONTEXT_CLIENT_VERSION, 2, V_EGL_NONE };
+                g_hw_ctx = p_eglCreateContext(g_dpy, g_cfg, g_ra_ctx, ca);
+              }
+              p_eglMakeCurrent(g_dpy, g_surf, g_surf, g_ra_ctx);
+              vr5_bridge_restore_fb0();
+              return true;
+            }
+            if (g_vr5_failed) return false;
+
+            if (access("/dev/ogl_vr5", R_OK | W_OK) != 0 ||
+                access("/opt/vr5_gl/glibc_bridge/libdl.so.0", R_OK) != 0) {
+              g_vr5_failed = true;
+              return false;
+            }
+
+            init_morton_lut();
+            const char *yf_env = getenv("VR5_RA_NO_YFLIP");
+            g_y_flip = (yf_env && yf_env[0] == '1') ? 0 : 1;
+            const char *ext_env = getenv("VR5_RA_ALLOW_GL_EXT");
+            g_allow_gl_ext = (ext_env && ext_env[0] == '1');
+
+            g_fb0_fd = open("/dev/fb0", O_RDWR);
+            if (g_fb0_fd >= 0) {
+              struct fb_fix_screeninfo fix0;
+              if (ioctl(g_fb0_fd, FBIOGET_VSCREENINFO, &g_saved_fb0_var) == 0)
+                g_have_fb0_var = true;
+              if (ioctl(g_fb0_fd, FBIOGET_FSCREENINFO, &fix0) == 0 && fix0.smem_len >= 320u * 240u * 2u) {
+                g_fb0_map_len = fix0.smem_len;
+                void *mp = mmap(NULL, g_fb0_map_len, PROT_READ | PROT_WRITE, MAP_SHARED, g_fb0_fd, 0);
+                if (mp != MAP_FAILED) g_fb0_map = (uint16_t *)mp;
+              }
+            }
+            atexit(vr5_bridge_restore_fb0);
+
+            mkdir("/tmp/vr5_ra_bin", 0755);
+            const char *cdir = "/tmp/vr5_ra_bin/cache_v50";
+            if (access("/configs/.config/retroarch", W_OK) == 0) {
+              mkdir("/configs/.config/retroarch/vr5_cache_v50", 0755);
+              cdir = "/configs/.config/retroarch/vr5_cache_v50";
+            } else {
+              mkdir(cdir, 0755);
+            }
+            setenv("VR5_SHADER_CACHE_DIR", cdir, 1);
+
+            if (!cache_dir_has_bins(cdir) && g_fb0_map) {
+              vr5_bridge_restore_fb0();
+              draw_cold_cache_banner_fb0(g_fb0_map);
+            }
+
+            if (!write_atomic_bin("/tmp/vr5_ra_bin/vr5_cc_wrap", kVr5CcWrap, sizeof(kVr5CcWrap)) ||
+                !write_atomic_bin("/tmp/vr5_ra_bin/libvr5_boot.so", kVr5BootSo, sizeof(kVr5BootSo))) {
+              g_vr5_failed = true;
+              return false;
+            }
+            mkdir("/tmp/vr5_bin", 0755);
+            (void)write_atomic_bin("/tmp/vr5_bin/vr5_cc_wrap", kVr5CcWrap, sizeof(kVr5CcWrap));
+            (void)write_atomic_bin("/tmp/vr5_bin/libvr5_boot.so", kVr5BootSo, sizeof(kVr5BootSo));
+            const char *bins[4] = {
+              "/tmp/vr5_ra_bin/vr5_clang", "/tmp/vr5_ra_bin/vr5_llc",
+              "/tmp/vr5_bin/vr5_clang",    "/tmp/vr5_bin/vr5_llc"
+            };
+            for (int i = 0; i < 4; ++i) {
+              const char *tgt = (i < 2) ? "/tmp/vr5_ra_bin/vr5_cc_wrap" : "/tmp/vr5_bin/vr5_cc_wrap";
+              unlink(bins[i]);
+              if (symlink(tgt, bins[i]) != 0)
+                (void)write_atomic_bin(bins[i], kVr5CcWrap, sizeof(kVr5CcWrap));
+            }
+
+            const char *cur_p = getenv("PATH");
+            char np[512];
+            snprintf(np, sizeof(np), "/tmp/vr5_ra_bin:/tmp/vr5_bin:/opt/vr5_gl/glibc_bin:%s",
+                     (cur_p && cur_p[0]) ? cur_p : "/usr/bin:/bin");
+            setenv("PATH", np, 1);
+
+            g_h_boot = dlopen("/tmp/vr5_ra_bin/libvr5_boot.so", RTLD_NOW | RTLD_GLOBAL);
+            if (!g_h_boot) { g_vr5_failed = true; return false; }
+            g_h_egl  = dlopen("/opt/vr5_gl/glibc_bridge/libEGL.so", RTLD_NOW | RTLD_NOLOAD | RTLD_GLOBAL);
+            g_h_vr5  = dlopen("/opt/vr5_gl/glibc_bridge/libvr5.so", RTLD_NOW | RTLD_NOLOAD | RTLD_GLOBAL);
+            g_h_gles = dlopen("/opt/vr5_gl/glibc_bridge/libGLESv2.so", RTLD_NOW | RTLD_NOLOAD | RTLD_GLOBAL);
+            if (!g_h_egl)  g_h_egl  = g_h_boot;
+            if (!g_h_vr5)  g_h_vr5  = g_h_boot;
+            if (!g_h_gles) g_h_gles = g_h_boot;
+
+            p_eglGetDisplay          = vr5_sym(g_h_egl, "eglGetDisplay");
+            p_eglInitialize          = vr5_sym(g_h_egl, "eglInitialize");
+            p_eglBindAPI             = vr5_sym(g_h_egl, "eglBindAPI");
+            p_eglChooseConfig        = vr5_sym(g_h_egl, "eglChooseConfig");
+            p_eglCreateWindowSurface = vr5_sym(g_h_egl, "eglCreateWindowSurface");
+            p_eglCreateContext       = vr5_sym(g_h_egl, "eglCreateContext");
+            p_eglMakeCurrent         = vr5_sym(g_h_egl, "eglMakeCurrent");
+            p_eglGetCurrentContext   = vr5_sym(g_h_egl, "eglGetCurrentContext");
+            p_CurrentContext         = vr5_sym(g_h_gles, "_ZN3EGL15ContextGLESBase14CurrentContextEv");
+            p_FBU_GetMemory          = vr5_sym(g_h_vr5,  "_ZN3EGL15FrameBufferUnit9GetMemoryEv");
+          __FP_LOADS__
+
+            if (!p_eglGetDisplay || !p_eglInitialize || !p_eglChooseConfig ||
+                !p_eglCreateWindowSurface || !p_eglCreateContext || !p_eglMakeCurrent ||
+                !real_glGenFramebuffers || !real_glBindFramebuffer) {
+              g_vr5_failed = true;
+              vr5_bridge_restore_fb0();
+              return false;
+            }
+
+            g_dpy = p_eglGetDisplay(NULL);
+            int maj = 0, min = 0;
+            if (!p_eglInitialize(g_dpy, &maj, &min)) {
+              g_vr5_failed = true;
+              vr5_bridge_restore_fb0();
+              return false;
+            }
+            if (p_eglBindAPI) p_eglBindAPI(V_EGL_OPENGL_ES_API);
+
+            int ncfg = 0;
+            const int w_attr[] = {
+              V_EGL_SURFACE_TYPE, V_EGL_WINDOW_BIT,
+              V_EGL_RENDERABLE_TYPE, V_EGL_OPENGL_ES2_BIT,
+              V_EGL_NONE
+            };
+            if (!p_eglChooseConfig(g_dpy, w_attr, &g_cfg, 1, &ncfg) || ncfg <= 0) {
+              g_vr5_failed = true;
+              vr5_bridge_restore_fb0();
+              return false;
+            }
+            g_surf = p_eglCreateWindowSurface(g_dpy, g_cfg, NULL, NULL);
+            const int ca[] = { V_EGL_CONTEXT_CLIENT_VERSION, 2, V_EGL_NONE };
+            g_ra_ctx = g_surf ? p_eglCreateContext(g_dpy, g_cfg, NULL, ca) : NULL;
+            if (!g_surf || !g_ra_ctx || !p_eglMakeCurrent(g_dpy, g_surf, g_surf, g_ra_ctx)) {
+              g_vr5_failed = true;
+              vr5_bridge_restore_fb0();
+              return false;
+            }
+            if (want_hw_ctx) {
+              g_hw_ctx = p_eglCreateContext(g_dpy, g_cfg, g_ra_ctx, ca);
+            }
+            /* Immediately blank /dev/fb1 and reclaim MLC Layer 1 for 16bpp /dev/fb0! */
+            vr5_bridge_restore_fb0();
+
+            real_glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
+            real_glPixelStorei(GL_PACK_ALIGNMENT, 2);
+            real_glGenTextures(1, &g_display_tex);
+            real_glBindTexture(GL_TEXTURE_2D, g_display_tex);
+            real_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            real_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            real_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            real_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            real_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 320, 256, 0, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, NULL);
+
+            real_glGenFramebuffers(1, &g_display_fbo);
+            real_glBindFramebuffer(GL_FRAMEBUFFER, g_display_fbo);
+            real_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_display_tex, 0);
+            if (real_glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+              g_vr5_failed = true;
+              vr5_bridge_restore_fb0();
+              return false;
+            }
+
+            real_glViewport(0, 0, 320, 240);
+            real_glDisable(GL_SCISSOR_TEST);
+            real_glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+            real_glClear(GL_COLOR_BUFFER_BIT);
+            real_glEnable(GL_SCISSOR_TEST);
+            real_glScissor(0, 64,  1, 1); real_glClearColor(0.0f, 0.0f, 1.0f, 1.0f); real_glClear(GL_COLOR_BUFFER_BIT);
+            real_glScissor(0, 239, 1, 1); real_glClearColor(1.0f, 1.0f, 0.0f, 1.0f); real_glClear(GL_COLOR_BUFFER_BIT);
+            real_glDisable(GL_SCISSOR_TEST);
+            real_glFinish();
+
+            if (query_bound_fbo_mem(&g_out_virt, &g_out_sz) && g_out_sz >= 320u * 256u * 2u) {
+              const volatile uint16_t *p16 = (const volatile uint16_t *)g_out_virt;
+              const uint32_t max_px = g_out_sz / 2u;
+              for (unsigned tpr = 5u; tpr <= 8u; ++tpr) {
+                uint32_t i64  = vr5_morton_px_index(0u, 64u, tpr);
+                uint32_t i239 = vr5_morton_px_index(0u, 239u, tpr);
+                if (i239 < max_px && p16[i64] == 0x001Fu && p16[i239] == 0xFFE0u) {
+                  g_out_tpr = tpr;
+                  break;
+                }
+              }
+            }
+            real_glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+            real_glClear(GL_COLOR_BUFFER_BIT);
+            real_glFinish();
+
+            g_vr5_inited = true;
+            return true;
+          }
+
+          void vr5_bridge_set_swap_interval(unsigned interval) {
+            g_swap_interval = interval;
+            if (interval == 0u && g_have_fb0_var && g_fb0_fd >= 0) {
+              struct fb_var_screeninfo v0 = g_saved_fb0_var;
+              v0.xoffset = 0;
+              v0.yoffset = 0;
+              (void)ioctl(g_fb0_fd, FBIOPAN_DISPLAY, &v0);
+            }
+          }
+
+          void vr5_bridge_bind_hw_render(bool enable) {
+            if (!g_vr5_inited) return;
+            g_in_hw_core = enable;
+            void *target_ctx = (enable && g_hw_ctx) ? g_hw_ctx : g_ra_ctx;
+            if (p_eglMakeCurrent && target_ctx) {
+              p_eglMakeCurrent(g_dpy, g_surf, g_surf, target_ctx);
+            }
+            if (!enable && real_glBindFramebuffer && g_display_fbo) {
+              real_glBindFramebuffer(GL_FRAMEBUFFER, g_display_fbo);
+            }
+          }
+
+          void vr5_bridge_swap_buffers(void) {
+            if (!g_vr5_inited || !g_fb0_map) return;
+            if (real_glFinish) real_glFinish();
+
+            const bool do_pan = (g_swap_interval > 0u) && (g_fb0_map_len >= 320u * 480u * 2u) && (g_fb0_fd >= 0);
+            const unsigned page = do_pan ? (g_frame_no & 1u) : 0u;
+            ++g_frame_no;
+            uint16_t *dst = g_fb0_map + page * (320u * 240u);
+
+            if (g_out_virt && g_out_sz >= (g_out_tpr * 4u * 8192u) && (((uintptr_t)g_out_virt & 7u) == 0u)) {
+              vr5_unswizzle_320x240_morton565(dst, g_out_virt, g_out_tpr, g_y_flip);
+            } else if (real_glReadPixels) {
+              static uint16_t tmp_rb[320 * 240];
+              real_glBindFramebuffer(GL_FRAMEBUFFER, g_display_fbo);
+              real_glReadPixels(0, 0, 320, 240, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, tmp_rb);
+              for (unsigned y = 0; y < 240u; ++y) {
+                const unsigned sy = g_y_flip ? (239u - y) : y;
+                memcpy(dst + y * 320u, tmp_rb + sy * 320u, 320u * 2u);
+              }
+            }
+
+            if (do_pan && g_have_fb0_var) {
+              struct fb_var_screeninfo vp = g_saved_fb0_var;
+              vp.xoffset = 0;
+              vp.yoffset = page * 240u;
+              (void)ioctl(g_fb0_fd, FBIOPAN_DISPLAY, &vp);
+            }
+          }
+
+          void (*vr5_bridge_get_proc_address(const char *sym))(void) {
+            static const struct { const char *n; void *fn; } k_tbl[] = {
+          __PROC_ENTRIES__
+              { NULL, NULL }
+            };
+            if (!sym) return NULL;
+            for (size_t i = 0; k_tbl[i].n != NULL; ++i) {
+              if (strcmp(sym, k_tbl[i].n) == 0)
+                return (void (*)(void))k_tbl[i].fn;
+            }
+            if (!g_allow_gl_ext)
+              return NULL;
+            void *p = vr5_sym(g_h_gles, sym);
+            return (void (*)(void))p;
+          }
+          '''
+
+          bridge_c = (
+              bridge_hdr + "\n"
+              + "\n".join(fp_decls) + "\n"
+              + "\n".join(fn_defs) + "\n"
+              + bridge_body.replace("__FP_LOADS__", "\n".join(fp_loads)).replace("__PROC_ENTRIES__", "\n".join(proc_entries))
+          )
+          open("/tmp/vr5_gles2_bridge.c", "w").write(bridge_c)
+          subprocess.run([
+              "arm-linux-gnueabi-gcc-8", "-std=gnu11",
+              "-mcpu=cortex-a9", "-mtune=cortex-a9", "-mfpu=vfpv3-d16", "-mfloat-abi=softfp", "-marm",
+              "-O3", "-fPIC", "-Wall", "-Wextra", "-Werror",
+              "-U__ARM_NEON", "-U__ARM_NEON__", "-U_FORTIFY_SOURCE", "-D_FORTIFY_SOURCE=0", "-fno-stack-protector",
+              f"-I{inc_dir}", "-I/tmp",
+              "-c", "/tmp/vr5_gles2_bridge.c", "-o", "/tmp/vr5_gles2_bridge.o"
+          ], check=True)
+          subprocess.run(["arm-linux-gnueabi-ar", "rcs", os.path.join(lib_dir, "libGLESv2.a"), "/tmp/vr5_gles2_bridge.o"], check=True)
+          nm_gles = subprocess.check_output(["arm-linux-gnueabi-nm", "--defined-only", os.path.join(lib_dir, "libGLESv2.a")]).decode("utf-8", "replace")
+          for req_sym in ("glGetString", "glBindFramebuffer", "leap_vr5_host_get_egl", "vr5_bridge_ensure_init"):
+              assert re.search(rf"\bT\s+{req_sym}\b", nm_gles), f"Missing {req_sym} in libGLESv2.a!"
+
+          egl_syms = [
+              "eglGetDisplay", "eglInitialize", "eglTerminate", "eglGetConfigs", "eglChooseConfig",
+              "eglGetConfigAttrib", "eglCreateWindowSurface", "eglCreatePbufferSurface", "eglCreatePixmapSurface",
+              "eglDestroySurface", "eglQuerySurface", "eglBindAPI", "eglQueryAPI", "eglWaitClient",
+              "eglReleaseThread", "eglCreatePbufferFromClientBuffer", "eglSurfaceAttrib", "eglBindTexImage",
+              "eglReleaseTexImage", "eglSwapInterval", "eglCreateContext", "eglDestroyContext", "eglMakeCurrent",
+              "eglGetCurrentContext", "eglGetCurrentSurface", "eglGetCurrentDisplay", "eglQueryContext",
+              "eglWaitGL", "eglWaitNative", "eglSwapBuffers", "eglCopyBuffers", "eglGetProcAddress",
+              "eglQueryString", "eglGetError"
+          ]
+          open("/tmp/egl_cfg_stub.c", "w").write("\n".join(f"__attribute__((weak)) void {s}(void) {{}}" for s in egl_syms) + "\n")
+          subprocess.run([
+              "arm-linux-gnueabi-gcc-8", "-mcpu=cortex-a9", "-mfpu=vfpv3-d16", "-mfloat-abi=softfp", "-marm",
+              "-O2", "-fPIC", "-c", "/tmp/egl_cfg_stub.c", "-o", "/tmp/egl_cfg_stub.o"
+          ], check=True)
+          subprocess.run(["arm-linux-gnueabi-ar", "rcs", os.path.join(lib_dir, "libEGL.a"), "/tmp/egl_cfg_stub.o"], check=True)
+          print(f"[VR5Bridge] Built libGLESv2.a ({len(protos)} GLES2 entrypoints) + configure-time libEGL.a")
+
+          pcs = {
+              "alsa.pc": ("alsa", "ALSA", "1.1.3", "-lasound", ""),
+              "sdl.pc": ("sdl", "SDL", "1.2.15", "-lSDL -lpthread", f"-I{inc_dir}/SDL -D_REENTRANT"),
+              "freetype2.pc": ("freetype2", "FreeType 2", "22.1.16", "-lfreetype", f"-I{inc_dir}/freetype2"),
+              "glesv2.pc": ("glesv2", "OpenGL ES 2.0", "2.0", "-lGLESv2 -ldl", ""),
+              "egl.pc": ("egl", "EGL", "1.4", "-lEGL -ldl", ""),
+          }
+          for fn, (nm, desc, ver, libs, cfl) in pcs.items():
+              pc_lines = [
+                  f"prefix={sysroot}",
+                  f"exec_prefix={sysroot}",
+                  f"libdir={lib_dir}",
+                  f"includedir={inc_dir}",
+                  "",
+                  f"Name: {nm}",
+                  f"Description: {desc}",
+                  f"Version: {ver}",
+                  f"Libs: -L{lib_dir} {libs}",
+                  f"Cflags: -I{inc_dir} {cfl}".strip(),
+                  "",
+              ]
+              open(os.path.join(pc_dir, fn), "w").write("\n".join(pc_lines))
+
+          sdl_cfg = os.path.join(bin_dir, "sdl-config")
+          open(sdl_cfg, "w").write(
+              "#!/bin/sh\n"
+              "case \"$1\" in\n"
+              "  --version) echo 1.2.15 ;;\n"
+              f"  --cflags) echo \"-I{inc_dir}/SDL -D_REENTRANT\" ;;\n"
+              f"  --libs) echo \"-L{lib_dir} -lSDL -lpthread\" ;;\n"
+              "esac\n"
+          )
+          os.chmod(sdl_cfg, 0o755)
+          for dst_name, target in [
+              ("arm-linux-gnueabi-gcc", "/usr/bin/arm-linux-gnueabi-gcc-8"),
+              ("arm-linux-gnueabi-g++", "/usr/bin/arm-linux-gnueabi-g++-8"),
+              ("arm-linux-gnueabi-pkg-config", "/usr/bin/pkg-config"),
+              ("arm-linux-gnueabi-sdl-config", sdl_cfg),
+          ]:
+              lp = os.path.join(bin_dir, dst_name)
+              if os.path.exists(lp): os.unlink(lp)
+              os.symlink(target, lp)
+          PY_SYSROOT
+
+          # 4. Configure RetroArch v1.9.7 for ARMv7 Cortex-A9 VFPv3-D16 softfp
+          cd /work/ra_src
+          export PATH="/tmp/armel_sysroot/bin:$PATH"
+          export PKG_CONFIG_PATH="/tmp/armel_sysroot/lib/pkgconfig"
+          export PKG_CONFIG_LIBDIR="/tmp/armel_sysroot/lib/pkgconfig"
+          export CC="arm-linux-gnueabi-gcc-8"
+          export CXX="arm-linux-gnueabi-g++-8"
+          export AR="arm-linux-gnueabi-ar"
+          export RANLIB="arm-linux-gnueabi-ranlib"
+          export ASFLAGS="-mcpu=cortex-a9 -mfpu=vfpv3-d16 -mfloat-abi=softfp -marm -U__ARM_NEON -U__ARM_NEON__ -UHAVE_NEON"
+          A9_FLAGS="-mcpu=cortex-a9 -mtune=cortex-a9 -mfpu=vfpv3-d16 -mfloat-abi=softfp -marm -O3 -ffast-math -fno-finite-math-only -fdata-sections -ffunction-sections -DMESA_EGL_NO_X11_HEADERS -DEGL_NO_X11 -U__ARM_NEON -U__ARM_NEON__ -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -fno-stack-protector -I/tmp/armel_sysroot/include -I/tmp/armel_sysroot/include/freetype2 -I/tmp/armel_sysroot/include/SDL"
+          export CFLAGS="$A9_FLAGS"
+          export CXXFLAGS="$A9_FLAGS"
+          export LDFLAGS="-L/tmp/armel_sysroot/lib -Wl,--gc-sections -Wl,--as-needed -static-libstdc++ -static-libgcc"
+
+          CFG_OPTS=$(python3 - << 'PY_CFG_ARGS'
+          import re
+          qp = open("/work/ra_src/qb/config.params.sh", "r", encoding="utf-8", errors="replace").read()
+          known = set(m.group(1).lower() for m in re.finditer(r"^HAVE_([A-Z0-9_]+)=", qp, re.M))
+          wanted = [
+              ("disable", "neon"),
+              ("enable",  "opengles"),
+              ("disable", "opengles3"),
+              ("disable", "opengles3_1"),
+              ("disable", "opengles3_2"),
+              ("disable", "opengl1"),
+              ("disable", "opengl_core"),
+              ("disable", "vulkan"),
+              ("disable", "glslang"),
+              ("disable", "spirv_cross"),
+              ("disable", "slang"),
+              ("disable", "crtswitchres"),
+              ("disable", "switchres"),
+              ("disable", "udev"),
+              ("disable", "kms"),
+              ("disable", "x11"),
+              ("disable", "wayland"),
+              ("disable", "qt"),
+              ("disable", "sdl2"),
+              ("disable", "pulse"),
+              ("disable", "oss"),
+              ("disable", "jack"),
+              ("disable", "al"),
+              ("disable", "roar"),
+              ("disable", "coreaudio"),
+              ("disable", "v4l2"),
+              ("disable", "parport"),
+              ("disable", "cdrom"),
+              ("disable", "discord"),
+              ("disable", "ssl"),
+              ("disable", "dbus"),
+              ("disable", "systemd"),
+              ("enable",  "sdl"),
+              ("enable",  "alsa"),
+              ("enable",  "freetype"),
+              ("enable",  "threads"),
+              ("enable",  "builtinzlib"),
+              ("enable",  "rgui"),
+          ]
+          out = ["--host=arm-linux-gnueabi"]
+          for mode, opt in wanted:
+              if opt in known:
+                  out.append(f"--{mode}-{opt}")
+          print(" ".join(out))
+          PY_CFG_ARGS
+          )
+          echo "[Configure] Running ./configure $CFG_OPTS"
+          ./configure $CFG_OPTS 2>&1 | tee /work/build_retroarch_vr5.log
+
+          echo "{ leap_vr5_host_get_egl; };" > /tmp/vr5_export.syms
+
+          # 5. Lock config.mk & config.h for VR5 GLES2 + ALSA + SDL + FreeType + RGUI (disable generic HAVE_EGL/GL3/GL1)
+          python3 - << 'PY_CFGMK'
+          import re
+          mk = open("/work/ra_src/config.mk", "r").read()
+          mk = re.sub(r"\s-l(?:EGL|GL)\b", "", mk)
+          m_libs = re.search(r"^LIBS\s*:?=(.*)$", mk, re.M)
+          orig_libs = m_libs.group(1).strip() if m_libs else ""
+          def set_mk(txt, k, v):
+              if re.search(rf"^{k}\s*:?=", txt, re.M):
+                  return re.sub(rf"^{k}\s*:?=.*$", f"{k} = {v}", txt, flags=re.M)
+              return txt + f"\n{k} = {v}\n"
+          for k, v in [
+              ("HAVE_OPENGLES", "1"), ("HAVE_OPENGLES2", "1"), ("HAVE_GLSL", "1"),
+              ("HAVE_OPENGL1", "0"), ("HAVE_OPENGL_CORE", "0"), ("HAVE_OPENGLES3", "0"),
+              ("HAVE_VULKAN", "0"), ("HAVE_SLANG", "0"), ("HAVE_GLSLANG", "0"), ("HAVE_SPIRV_CROSS", "0"),
+              ("HAVE_EGL", "0"), ("HAVE_UDEV", "0"), ("HAVE_ALSA", "1"), ("HAVE_SDL", "1"),
+              ("HAVE_FREETYPE", "1"), ("HAVE_RGUI", "1"), ("HAVE_THREADS", "1"),
+              ("HAVE_ZLIB", "1"), ("HAVE_BUILTINZLIB", "1"), ("HAVE_RPNG", "1"), ("HAVE_NEON", "0"),
+              ("ASFLAGS", "-mcpu=cortex-a9 -mfpu=vfpv3-d16 -mfloat-abi=softfp -marm -U__ARM_NEON -U__ARM_NEON__ -UHAVE_NEON"),
+              ("GL_LIBS", ""),
+              ("EGL_LIBS", ""),
+              ("OPENGLES_LIBS", "/tmp/armel_sysroot/lib/libGLESv2.a /tmp/armel_sysroot/lib/libleap_shim.a -ldl"),
+              ("GLES_LIBS", "/tmp/armel_sysroot/lib/libGLESv2.a /tmp/armel_sysroot/lib/libleap_shim.a -ldl"),
+              ("LIBS", f"/tmp/armel_sysroot/lib/libleap_shim.a {orig_libs} /tmp/armel_sysroot/lib/libGLESv2.a /tmp/armel_sysroot/lib/libleap_shim.a -ldl -lm -lpthread -lrt"),
+          ]:
+              mk = set_mk(mk, k, v)
+          mk += (
+              "\nCFLAGS += -DMESA_EGL_NO_X11_HEADERS -DEGL_NO_X11\n"
+              "CXXFLAGS += -DMESA_EGL_NO_X11_HEADERS -DEGL_NO_X11\n"
+              "LDFLAGS += -Wl,--as-needed -Wl,-u,leap_vr5_host_get_egl -Wl,--dynamic-list=/tmp/vr5_export.syms -static-libstdc++ -static-libgcc\n"
+          )
+          open("/work/ra_src/config.mk", "w").write(mk)
+
+          ch = open("/work/ra_src/config.h", "r").read()
+          for d in ("HAVE_OPENGLES", "HAVE_OPENGLES2", "HAVE_GLSL", "HAVE_RGUI", "HAVE_ALSA", "HAVE_SDL", "HAVE_FREETYPE"):
+              if f"#define {d} " not in ch:
+                  ch += f"\n#ifndef {d}\n#define {d} 1\n#endif\n"
+          ch += (
+              "\n#undef HAVE_EGL\n#undef HAVE_UDEV\n#undef HAVE_OPENGL1\n#undef HAVE_OPENGL_CORE\n"
+              "#undef HAVE_OPENGLES3\n#undef HAVE_VULKAN\n#undef HAVE_SLANG\n#undef HAVE_GLSLANG\n"
+              "#undef HAVE_SPIRV_CROSS\n#undef HAVE_NEON\n#undef __ARM_NEON__\n#undef __ARM_NEON\n"
+          )
+          open("/work/ra_src/config.h", "w").write(ch)
+          print("[RetroArch] Locked config.mk & config.h for VR5 GLES2 + ALSA + SDL + FreeType + RGUI")
+          PY_CFGMK
+
+          # 6. Introspect gfx_ctx_driver_t from retroarch.h, generate & pre-flight compile vr5_ctx.c,
+          #    harvest actual GL/GLES context driver symbols from gfx/drivers_context/*.c & register &gfx_ctx_vr5
+          #    in const static gfx_ctx_driver_t *gfx_ctx_gl_drivers[] (verifying via nm), isolate sdl_gl_ctx & *neon*.o,
+          #    and add libts.so.0 touchscreen RETRO_DEVICE_POINTER hook
+          python3 - << 'PY_RA_PATCH'
+          import glob, os, re, shlex, subprocess
+
+          ra_root = "/work/ra_src"
+          ctx_dir = os.path.join(ra_root, "gfx/drivers_context")
+
+          # 6a. Walk all .h files across /work/ra_src (prioritizing root retroarch.h & gfx/*.h)
+          all_hdrs = [
+              os.path.join(ra_root, "retroarch.h"),
+              os.path.join(ra_root, "driver.h"),
+              os.path.join(ra_root, "gfx/video_driver.h"),
+              os.path.join(ra_root, "gfx/video_defines.h"),
+              os.path.join(ra_root, "gfx/video_context_driver.h"),
+          ]
+          for root_d, _, files in os.walk(ra_root):
+              for fn in sorted(files):
+                  if fn.endswith(".h"):
+                      fp = os.path.join(root_d, fn)
+                      if fp not in all_hdrs:
+                          all_hdrs.append(fp)
+
+          vcd_h_path = None
+          for hp in all_hdrs:
+              if not os.path.exists(hp):
+                  continue
+              txt = open(hp, "r", encoding="utf-8", errors="replace").read()
+              if re.search(r"\}\s*gfx_ctx_driver_t\s*;|struct\s+gfx_ctx_driver\s*\{", txt):
+                  vcd_h_path = hp
+                  break
+          if not vcd_h_path:
+              for hp in all_hdrs:
+                  if os.path.exists(hp):
+                      txt = open(hp, "r", encoding="utf-8", errors="replace").read()
+                      if "gfx_ctx_driver_t" in txt:
+                          vcd_h_path = hp
+                          break
+          assert vcd_h_path, "gfx_ctx_driver_t header not found!"
+          print(f"[RetroArch] Discovered gfx_ctx_driver_t header: {vcd_h_path}")
+
+          # 6b. Extract exact Makefile compile flags (-I and -D) via `make -n V=1` (preferring retroarch.c)
+          extra_cc_flags = []
+          dry_make = subprocess.check_output(["make", "-n", "V=1"], cwd=ra_root).decode("utf-8", "replace")
+          assert ("gl2.o" in dry_make or "gfx/drivers/gl.o" in dry_make), "GLES2 gl2.o renderer missing from make plan!"
+          use_griffin = ("griffin.o" in dry_make)
+          for target_src in ("retroarch.c", "gfx/video_driver.c", "gfx/drivers/gl2.c"):
+              for ln in dry_make.splitlines():
+                  if target_src in ln and ("gcc" in ln or "cc" in ln):
+                      for tok in shlex.split(ln):
+                          if tok.startswith(("-D", "-I")):
+                              if tok.startswith("-I") and not tok[2:].startswith("/"):
+                                  tok = "-I" + os.path.normpath(os.path.join(ra_root, tok[2:]))
+                              if tok not in extra_cc_flags:
+                                  extra_cc_flags.append(tok)
+                      break
+              if extra_cc_flags:
+                  break
+          print(f"[RetroArch] Harvested {len(extra_cc_flags)} Makefile compile flags; verified gl2.o GLES2 renderer active")
+
+          a9_cc_base = [
+              "arm-linux-gnueabi-gcc-8", "-std=gnu99",
+              "-mcpu=cortex-a9", "-mtune=cortex-a9", "-mfpu=vfpv3-d16", "-mfloat-abi=softfp", "-marm",
+              "-DMESA_EGL_NO_X11_HEADERS", "-DEGL_NO_X11",
+              "-U__ARM_NEON", "-U__ARM_NEON__", "-U_FORTIFY_SOURCE", "-D_FORTIFY_SOURCE=0", "-fno-stack-protector",
+              "-Wno-unused-result", "-Wno-unused-variable",
+              "-DHAVE_CONFIG_H",
+              f"-I{ra_root}", f"-I{ra_root}/gfx", f"-I{ra_root}/libretro-common/include",
+              f"-I{ra_root}/deps", f"-I{ra_root}/deps/stb", f"-I{ra_root}/deps/7zip",
+              "-I/tmp/armel_sysroot/include", "-I/tmp/armel_sysroot/include/freetype2", "-I/tmp/armel_sysroot/include/SDL",
+          ]
+          for fl in extra_cc_flags:
+              if fl not in a9_cc_base:
+                  a9_cc_base.append(fl)
+
+          strict_c_errs = [
+              "-Wall",
+              "-Werror=implicit-function-declaration",
+              "-Werror=incompatible-pointer-types",
+              "-Werror=int-conversion",
+              "-Werror=return-type",
+          ]
+
+          # Pre-flight verify leap_glibc218_shim.c under exact ARMv7 + Makefile flags
+          shim_c_path = os.path.join(ctx_dir, "leap_glibc218_shim.c")
+          subprocess.run(
+              a9_cc_base + ["-O3", "-ffast-math", "-fno-finite-math-only"] + strict_c_errs + ["-c", shim_c_path, "-o", "/tmp/shim_preflight.o"],
+              check=True
+          )
+          os.unlink("/tmp/shim_preflight.o")
+          print("[RetroArch] Pre-flight compiled leap_glibc218_shim.c cleanly")
+
+          # 6c. Build exact #include block for gfx/drivers_context/vr5_ctx.c & extract preprocessed struct members
+          inc_candidates = [
+              os.path.join(ra_root, "configuration.h"),
+              os.path.join(ra_root, "retroarch.h"),
+              os.path.join(ra_root, "verbosity.h"),
+              os.path.join(ra_root, "gfx/video_defines.h"),
+              os.path.join(ra_root, "gfx/video_driver.h"),
+              os.path.join(ra_root, "gfx/video_context_driver.h"),
+          ]
+          if vcd_h_path not in inc_candidates:
+              inc_candidates.append(vcd_h_path)
+
+          rel_includes = []
+          for ip in inc_candidates:
+              if os.path.exists(ip):
+                  rel_p = os.path.relpath(ip, ctx_dir).replace("\\", "/")
+                  if rel_p not in rel_includes:
+                      rel_includes.append(rel_p)
+
+          inc_lines = [
+              "#include <stdlib.h>",
+              "#include <string.h>",
+              "#include <stdbool.h>",
+              "#include <stdint.h>",
+              "",
+              "#ifdef HAVE_CONFIG_H",
+              "#include \"../../config.h\"",
+              "#endif",
+              "",
+          ] + [f"#include \"{ri}\"" for ri in rel_includes]
+
+          probe_c = os.path.join(ctx_dir, "_vr5_probe.c")
+          open(probe_c, "w", encoding="utf-8").write("\n".join(inc_lines) + "\n")
+          try:
+              pp_txt = subprocess.check_output(
+                  a9_cc_base + ["-E", "-P", "-include", os.path.join(ra_root, "config.h"), probe_c]
+              ).decode("utf-8", "replace")
+          finally:
+              if os.path.exists(probe_c):
+                  os.unlink(probe_c)
+
+          def extract_gfx_ctx_body(pp):
+              m_end = re.search(r"\}\s*gfx_ctx_driver_t\s*;", pp)
+              if m_end:
+                  rbrace = m_end.start()
+                  depth = 1
+                  pos = rbrace - 1
+                  while pos >= 0 and depth > 0:
+                      if pp[pos] == "}":
+                          depth += 1
+                      elif pp[pos] == "{":
+                          depth -= 1
+                      pos -= 1
+                  if depth == 0:
+                      return pp[pos + 2:rbrace]
+              m_td = re.search(r"\btypedef\s+struct\s+([A-Za-z_]\w*)\s+gfx_ctx_driver_t\s*;", pp)
+              tag = m_td.group(1) if m_td else "gfx_ctx_driver"
+              m_st = re.search(rf"\bstruct\s+{re.escape(tag)}\s*\{{", pp)
+              if m_st:
+                  b0 = m_st.end()
+                  depth = 1
+                  pos = b0
+                  while pos < len(pp) and depth > 0:
+                      if pp[pos] == "{":
+                          depth += 1
+                      elif pp[pos] == "}":
+                          depth -= 1
+                      pos += 1
+                  if depth == 0:
+                      return pp[b0:pos - 1]
+              return None
+
+          st_body = extract_gfx_ctx_body(pp_txt)
+          assert st_body, "Failed to extract gfx_ctx_driver_t body from preprocessed headers!"
+
+          clean_lines = [ln for ln in st_body.splitlines() if not ln.lstrip().startswith("#")]
+          st_clean = "\n".join(clean_lines)
+          st_clean = re.sub(r"\b__extension__\b", "", st_clean)
+          while "__attribute__" in st_clean:
+              st_next = re.sub(r"__attribute__\s*\(\([^()]*\)\)", "", st_clean)
+              if st_next == st_clean:
+                  st_next = re.sub(r"__attribute__\s*\(\(.*?\)\)", "", st_clean, flags=re.S)
+                  if st_next == st_clean:
+                      break
+              st_clean = st_next
+
+          pure_kw = {
+              "void", "char", "short", "int", "long", "float", "double",
+              "signed", "unsigned", "bool", "_Bool", "const", "volatile", "restrict",
+              "struct", "enum"
+          }
+          members = []
+          for raw_stmt in st_clean.split(";"):
+              s = " ".join(raw_stmt.strip().split())
+              if not s:
+                  continue
+              mf = re.match(r"^(?P<ret>.+?)\(\s*\*\s*(?P<name>[A-Za-z_]\w*)\s*\)\s*\((?P<params>.*)\)$", s)
+              if mf:
+                  ret = mf.group("ret").strip()
+                  name = mf.group("name").strip()
+                  p_str = mf.group("params").strip()
+                  if not p_str or p_str == "void":
+                      norm_params = []
+                  else:
+                      norm_params = []
+                      for idx, part in enumerate(p_str.split(",")):
+                          p = " ".join(part.strip().split())
+                          if p.endswith("*"):
+                              ptype = p
+                          else:
+                              toks = p.replace("*", " * ").split()
+                              if len(toks) >= 2 and toks[-2] in ("struct", "enum"):
+                                  ptype = p
+                              elif len(toks) == 2 and toks[0] in ("const", "volatile"):
+                                  ptype = p
+                              elif toks[-1] in pure_kw or toks[-1].endswith("_t"):
+                                  ptype = p
+                              elif len(toks) >= 2:
+                                  ptype = re.sub(r"\b" + re.escape(toks[-1]) + r"\s*$", "", p).strip()
+                              else:
+                                  ptype = p
+                          norm_params.append((ptype, f"a{idx}"))
+                  members.append(("fn", ret, name, norm_params))
+              else:
+                  ms = re.search(r"^(?P<type>.+?)\s*(?P<name>[A-Za-z_]\w*)$", s)
+                  if ms:
+                      members.append(("val", ms.group("type").strip(), ms.group("name").strip(), []))
+
+          assert len(members) >= 15, f"Expected >=15 members in gfx_ctx_driver_t, got {len(members)}"
+
+          ctx_out = [
+              "/* RetroArch Native Nexell VR5 GLES2 Context Driver for LeapsterGS */",
+          ] + inc_lines + [
+              "",
+              "extern bool vr5_bridge_ensure_init(bool want_hw_ctx);",
+              "extern void vr5_bridge_restore_fb0(void);",
+              "extern void vr5_bridge_set_swap_interval(unsigned interval);",
+              "extern void vr5_bridge_bind_hw_render(bool enable);",
+              "extern void vr5_bridge_swap_buffers(void);",
+              "extern void (*vr5_bridge_get_proc_address(const char *sym))(void);",
+              "",
+              "typedef struct vr5_ctx_data {",
+              "   bool use_hw_ctx;",
+              "   unsigned width;",
+              "   unsigned height;",
+              "} vr5_ctx_data_t;",
+              "",
+              "static enum gfx_ctx_api vr5_api = GFX_CTX_OPENGL_ES_API;",
+              "",
+          ]
+
+          implemented = {
+              "init", "destroy", "get_api", "bind_api", "swap_interval",
+              "set_video_mode", "get_video_size", "refresh_rate_get", "get_refresh_rate",
+              "get_video_output_size", "get_video_output_prev", "get_video_output_next",
+              "translate_aspect", "update_window_title", "check_window", "set_resize",
+              "has_focus", "suppress_screensaver", "swap_buffers",
+              "input_driver", "get_proc_address", "show_mouse",
+              "get_flags", "set_flags", "bind_hw_render"
+          }
+
+          desig = []
+          for kind, ret, name, params in members:
+              if kind == "val":
+                  if name == "has_windowed":
+                      desig.append(f"   .{name} = false,")
+                  elif name == "ident":
+                      desig.append(f'   .{name} = "vr5",')
+                  continue
+              if name not in implemented:
+                  continue
+
+              fn_sym = f"vr5_ctx_{name}"
+              sig_args = ", ".join(f"{pt} {pn}" for pt, pn in params) if params else "void"
+              vcasts = " ".join(f"(void){pn};" for _, pn in params)
+
+              if name == "init":
+                  body_c = (
+                      f"   {vcasts}\n"
+                      "   vr5_ctx_data_t *vr5 = (vr5_ctx_data_t*)calloc(1, sizeof(*vr5));\n"
+                      "   if (!vr5) return NULL;\n"
+                      "   vr5->width = 320; vr5->height = 240;\n"
+                      "   if (!vr5_bridge_ensure_init(vr5->use_hw_ctx)) {\n"
+                      "      RARCH_ERR(\"[VR5]: Failed to initialize Nexell VR5 GLES2 hardware bridge.\\n\");\n"
+                      "      free(vr5);\n"
+                      "      return NULL;\n"
+                      "   }\n"
+                      "   RARCH_LOG(\"[VR5]: Native VR5 GLES2 context ready (320x240 @ 60.132 Hz -> VFP /dev/fb0).\\n\");\n"
+                      "   return vr5;"
+                  )
+              elif name == "destroy":
+                  p0 = params[0][1] if params else "NULL"
+                  body_c = f"   {vcasts}\n   vr5_bridge_restore_fb0();\n   if ({p0}) free({p0});"
+              elif name == "get_api":
+                  body_c = f"   {vcasts}\n   return vr5_api;"
+              elif name == "bind_api":
+                  api_p = next((pn for pt, pn in params if "gfx_ctx_api" in pt), params[1][1] if len(params) > 1 else "GFX_CTX_OPENGL_ES_API")
+                  body_c = f"   {vcasts}\n   vr5_api = {api_p};\n   return ({api_p} == GFX_CTX_OPENGL_ES_API);"
+              elif name == "swap_interval":
+                  iv_p = params[-1][1]
+                  body_c = f"   {vcasts}\n   vr5_bridge_set_swap_interval(((int){iv_p} > 0) ? (unsigned){iv_p} : 0u);"
+              elif name == "set_video_mode":
+                  d_p = params[0][1]
+                  body_c = (
+                      f"   {vcasts}\n"
+                      f"   vr5_ctx_data_t *vr5 = (vr5_ctx_data_t*){d_p};\n"
+                      "   if (!vr5) return false;\n"
+                      "   vr5->width = 320; vr5->height = 240;\n"
+                      "   return vr5_bridge_ensure_init(vr5->use_hw_ctx);"
+                  )
+              elif name in ("get_video_size", "get_video_output_size"):
+                  d_p, w_p, h_p = params[0][1], params[1][1], params[2][1]
+                  body_c = (
+                      f"   {vcasts}\n"
+                      f"   vr5_ctx_data_t *vr5 = (vr5_ctx_data_t*){d_p};\n"
+                      f"   if ({w_p}) *{w_p} = vr5 ? vr5->width  : 320;\n"
+                      f"   if ({h_p}) *{h_p} = vr5 ? vr5->height : 240;"
+                  )
+              elif name == "translate_aspect":
+                  if len(params) >= 3:
+                      w_p, h_p = params[1][1], params[2][1]
+                      body_c = f"   {vcasts}\n   return ({h_p} > 0) ? ((float){w_p} / (float){h_p}) : (4.0f / 3.0f);"
+                  else:
+                      body_c = f"   {vcasts}\n   return 4.0f / 3.0f;"
+              elif name in ("refresh_rate_get", "get_refresh_rate"):
+                  body_c = f"   {vcasts}\n   return 60.132f;"
+              elif name == "check_window":
+                  q_p, r_p, w_p, h_p = params[1][1], params[2][1], params[3][1], params[4][1]
+                  body_c = (
+                      f"   {vcasts}\n"
+                      f"   if ({q_p}) *{q_p} = false;\n"
+                      f"   if ({r_p}) *{r_p} = false;\n"
+                      f"   if ({w_p}) *{w_p} = 320;\n"
+                      f"   if ({h_p}) *{h_p} = 240;"
+                  )
+              elif name == "has_focus":
+                  body_c = f"   {vcasts}\n   return true;"
+              elif name == "suppress_screensaver":
+                  body_c = f"   {vcasts}\n   return false;"
+              elif name == "swap_buffers":
+                  body_c = f"   {vcasts}\n   vr5_bridge_swap_buffers();"
+              elif name == "input_driver":
+                  in_p, ind_p = params[-2][1], params[-1][1]
+                  body_c = f"   {vcasts}\n   if ({in_p}) *{in_p} = NULL;\n   if ({ind_p}) *{ind_p} = NULL;"
+              elif name == "get_proc_address":
+                  sym_p = params[-1][1]
+                  body_c = f"   {vcasts}\n   return ({ret})vr5_bridge_get_proc_address({sym_p});"
+              elif name in ("get_video_output_prev", "get_video_output_next", "update_window_title", "set_resize", "show_mouse", "set_flags"):
+                  if ret in ("bool", "_Bool"):
+                      body_c = f"   {vcasts}\n   return false;"
+                  else:
+                      body_c = f"   {vcasts}"
+              elif name == "get_flags":
+                  body_c = f"   {vcasts}\n   return 0;"
+              elif name == "bind_hw_render":
+                  d_p, en_p = params[0][1], params[-1][1]
+                  body_c = (
+                      f"   {vcasts}\n"
+                      f"   vr5_ctx_data_t *vr5 = (vr5_ctx_data_t*){d_p};\n"
+                      f"   if (vr5 && {en_p} && !vr5->use_hw_ctx) {{\n"
+                      "      vr5->use_hw_ctx = true;\n"
+                      "      vr5_bridge_ensure_init(true);\n"
+                      "   }\n"
+                      f"   vr5_bridge_bind_hw_render({en_p});"
+                  )
+              ctx_out.append(f"static {ret} {fn_sym}({sig_args})\n{{\n{body_c}\n}}\n")
+              desig.append(f"   .{name} = {fn_sym},")
+
+          ctx_out.append("const gfx_ctx_driver_t gfx_ctx_vr5 = {\n" + "\n".join(desig) + "\n};\n")
+          vr5_ctx_path = os.path.join(ctx_dir, "vr5_ctx.c")
+          open(vr5_ctx_path, "w", encoding="utf-8").write("\n".join(ctx_out))
+
+          # Declare extern const gfx_ctx_driver_t gfx_ctx_vr5; immediately after `} gfx_ctx_driver_t;` in retroarch.h
+          vh_txt = open(vcd_h_path, "r", encoding="utf-8", errors="replace").read()
+          if "gfx_ctx_vr5" not in vh_txt:
+              vh_new, n_vh = re.subn(
+                  r"(\}\s*gfx_ctx_driver_t\s*;)",
+                  r"\1\nextern const gfx_ctx_driver_t gfx_ctx_vr5;",
+                  vh_txt, count=1
+              )
+              if n_vh == 0:
+                  vh_new, n_vh = re.subn(
+                      r"(typedef\s+struct\s+[A-Za-z_]\w*\s+gfx_ctx_driver_t\s*;)",
+                      r"\1\nextern const gfx_ctx_driver_t gfx_ctx_vr5;",
+                      vh_txt, count=1
+                  )
+              assert n_vh >= 1, f"Could not insert extern gfx_ctx_vr5 into {vcd_h_path}"
+              open(vcd_h_path, "w", encoding="utf-8").write(vh_new)
+
+          subprocess.run(a9_cc_base + ["-O3"] + strict_c_errs + ["-c", vr5_ctx_path, "-o", "/tmp/vr5_ctx_preflight.o"], check=True)
+          os.unlink("/tmp/vr5_ctx_preflight.o")
+          print(f"[RetroArch] Generated & pre-flight compiled vr5_ctx.c ({len(desig)} designated members, {len(members)} total struct members)")
+
+          # 6d. Harvest actual GL/GLES context driver symbols directly from gfx/drivers_context/*.c on disk
+          #     and register &gfx_ctx_vr5 across ALL .c/.h/.inl/.cpp files (handles `const static` in RetroArch v1.9.7!)
+          drop_ctx_syms = {"gfx_ctx_sdl_gl", "sdl_gl_ctx"}
+          pure_gl_syms, all_gl_syms = [], []
+          ctx_def_re = re.compile(r"\b(?:const\s+)?(?:gfx_ctx_driver_t|struct\s+gfx_ctx_driver)\s+([A-Za-z_]\w*)\s*=\s*\{")
+          for cfn in sorted(os.listdir(ctx_dir)):
+              if not cfn.endswith(".c") or cfn in ("vr5_ctx.c", "leap_glibc218_shim.c", "gfx_null_ctx.c"):
+                  continue
+              cfp = os.path.join(ctx_dir, cfn)
+              ctxt_d = open(cfp, "r", encoding="utf-8", errors="replace").read()
+              defs = ctx_def_re.findall(ctxt_d)
+              if cfn == "sdl_gl_ctx.c":
+                  drop_ctx_syms.update(defs)
+              if "GFX_CTX_OPENGL" in ctxt_d:
+                  for s in defs:
+                      if s not in all_gl_syms:
+                          all_gl_syms.append(s)
+                      if "GFX_CTX_VULKAN" not in ctxt_d and s not in pure_gl_syms:
+                          pure_gl_syms.append(s)
+
+          anchor_syms = pure_gl_syms if pure_gl_syms else all_gl_syms
+          assert anchor_syms, "No upstream GL/GLES gfx_ctx_driver_t definitions found in gfx/drivers_context/*.c!"
+          print(f"[RetroArch] Harvested {len(anchor_syms)} pure-GL/GLES context driver anchors from disk: {anchor_syms[:6]}")
+
+          skip_walk_dirs = {"deps", "libretro-common", ".git", "drivers_context"}
+          if not use_griffin:
+              skip_walk_dirs.add("griffin")
+
+          cand_files = []
+          for root_d, dirs_d, files_d in os.walk(ra_root):
+              dirs_d[:] = [d for d in sorted(dirs_d) if d not in skip_walk_dirs]
+              for fn_f in sorted(files_d):
+                  if fn_f.endswith((".c", ".h", ".inl", ".cpp", ".cxx")):
+                      cand_files.append(os.path.join(root_d, fn_f))
+
+          def mask_comments_and_pp(s):
+              s1 = re.sub(r"//[^\n]*|/\*[\s\S]*?\*/", lambda m: " " * len(m.group(0)), s)
+              return re.sub(r"(?m)^[ \t]*#[^\n]*", lambda m: " " * len(m.group(0)), s1)
+
+          def patch_with_anchors(syms_list):
+              are = re.compile(r"&\s*(?:" + "|".join(re.escape(s) for s in syms_list) + r")\b")
+              p_files = []
+              for cp in cand_files:
+                  ctxt = open(cp, "r", encoding="utf-8", errors="replace").read()
+                  if "&gfx_ctx_vr5" in ctxt or not are.search(ctxt):
+                      continue
+                  cmask = mask_comments_and_pp(ctxt)
+                  ins_positions = set()
+                  for m_a in are.finditer(cmask):
+                      pos = m_a.start()
+                      depth = 0
+                      i = pos - 1
+                      while i >= 0:
+                          ch_i = cmask[i]
+                          if ch_i == "}":
+                              depth += 1
+                          elif ch_i == "{":
+                              if depth == 0:
+                                  pre = cmask[max(0, i - 320):i].rstrip()
+                                  if pre.endswith("="):
+                                      decl_hdr = re.split(r"[;}]", pre)[-1].lower()
+                                      if not any(k in decl_hdr for k in ("_vk", "vulkan", "d3d", "metal")):
+                                          ins_positions.add(i + 1)
+                                      break
+                              else:
+                                  depth -= 1
+                          i -= 1
+                  if ins_positions:
+                      cnew = ctxt
+                      for ipos in sorted(ins_positions, reverse=True):
+                          cnew = cnew[:ipos] + "\n   &gfx_ctx_vr5," + cnew[ipos:]
+                      for dsym in sorted(drop_ctx_syms):
+                          cnew = re.sub(rf"&\s*{re.escape(dsym)}\s*,", "", cnew)
+                      open(cp, "w", encoding="utf-8").write(cnew)
+                      p_files.append(cp)
+              return p_files
+
+          patched_files = patch_with_anchors(anchor_syms)
+          if not patched_files and all_gl_syms != anchor_syms:
+              patched_files = patch_with_anchors(all_gl_syms)
+          assert patched_files, f"Could not locate GL context table using anchors {anchor_syms}!"
+
+          # Replace sdl_gl_ctx.c with a clean header-free stub so desktop <SDL/SDL_opengl.h> / <GL/gl.h> is never pulled in
+          sdl_gl_c = os.path.join(ctx_dir, "sdl_gl_ctx.c")
+          if os.path.exists(sdl_gl_c):
+              open(sdl_gl_c, "w", encoding="utf-8").write("typedef int leap_sdl_gl_isolated_t;\n")
+
+          for cp in patched_files:
+              verify_c = cp if cp.endswith((".c", ".cpp")) else os.path.join(ra_root, "retroarch.c")
+              subprocess.run(a9_cc_base + ["-O0", "-c", verify_c, "-o", "/tmp/vd_preflight.o"], check=True)
+              nm_vd = subprocess.check_output(["arm-linux-gnueabi-nm", "/tmp/vd_preflight.o"]).decode("utf-8", "replace")
+              os.unlink("/tmp/vd_preflight.o")
+              assert "gfx_ctx_vr5" in nm_vd, f"gfx_ctx_vr5 was inside inactive #ifdef in {cp} (verified via {verify_c})!"
+              for dsym in sorted(drop_ctx_syms):
+                  assert dsym not in nm_vd, f"Desktop-GL {dsym} still referenced in {verify_c}!"
+              print(f"[RetroArch] Registered &gfx_ctx_vr5 in {cp} & verified active ELF symbol in {verify_c}")
+
+          # 6e. Register leap_glibc218_shim.o + vr5_ctx.o in Makefile.common, strip sdl_gl_ctx.o/*neon*.o,
+          #     and prepend libleap_shim.a before -lm in Makefile $(LIBS) so GLIBC <= 2.18 .symver precedes all system libs
+          for mk_name in ("Makefile.common", "Makefile"):
+              mk_path = os.path.join(ra_root, mk_name)
+              if os.path.exists(mk_path):
+                  mk_txt = open(mk_path, "r", encoding="utf-8", errors="replace").read()
+                  mk_txt = re.sub(r"\S*sdl_gl_ctx\.o", "", mk_txt)
+                  mk_txt = re.sub(r"\S*neon\S*\.o", "", mk_txt)
+                  if mk_name == "Makefile.common":
+                      if "gfx/drivers_context/leap_glibc218_shim.o" not in mk_txt:
+                          mk_txt += "\nOBJ += gfx/drivers_context/leap_glibc218_shim.o\n"
+                      if "gfx/drivers_context/vr5_ctx.o" not in mk_txt:
+                          mk_txt += "OBJ += gfx/drivers_context/vr5_ctx.o\n"
+                  if mk_name == "Makefile":
+                      mk_txt += "\nLIBS := /tmp/armel_sysroot/lib/libleap_shim.a $(LIBS) /tmp/armel_sysroot/lib/libGLESv2.a /tmp/armel_sysroot/lib/libleap_shim.a\n"
+                  open(mk_path, "w", encoding="utf-8").write(mk_txt)
+          print("[RetroArch] Updated Makefile.common & Makefile (prepended libleap_shim.a before -lm, isolated sdl_gl_ctx.o & *neon*.o)")
+
+          # 6f. Add native libts.so.0 touchscreen RETRO_DEVICE_POINTER support to linuxraw_input.c
+          lr_in_path = os.path.join(ra_root, "input/drivers/linuxraw_input.c")
+          if os.path.exists(lr_in_path):
+              lri_orig = open(lr_in_path, "r", encoding="utf-8", errors="replace").read()
+              if "ts_setup" not in lri_orig:
+                  ts_helper = r'''
+          #include <dlfcn.h>
+          #include <sys/time.h>
+          #include <unistd.h>
+          #ifndef RETRO_DEVICE_POINTER
+          #define RETRO_DEVICE_POINTER 6
+          #endif
+          #ifndef RETRO_DEVICE_ID_POINTER_X
+          #define RETRO_DEVICE_ID_POINTER_X 0
+          #define RETRO_DEVICE_ID_POINTER_Y 1
+          #define RETRO_DEVICE_ID_POINTER_PRESSED 2
+          #endif
+          struct leap_ra_tsdev;
+          struct leap_ra_sample { int x; int y; unsigned int pressure; struct timeval tv; };
+          static void *g_ra_ts_dl = NULL;
+          static struct leap_ra_tsdev *g_ra_ts_dev = NULL;
+          static int (*g_ra_ts_read)(struct leap_ra_tsdev *, struct leap_ra_sample *, int) = NULL;
+          static bool g_ra_ts_inited = false, g_ra_ts_down = false;
+          static int g_ra_ts_x = 160, g_ra_ts_y = 120;
+          static void leap_ra_poll_tslib(void) {
+             if (!g_ra_ts_inited) {
+                g_ra_ts_inited = true;
+                const char *libs[3] = {"libts.so.0", "libts-0.0.so.0", "libts.so"};
+                for (int i = 0; i < 3 && !g_ra_ts_dl; ++i)
+                   g_ra_ts_dl = dlopen(libs[i], RTLD_LAZY | RTLD_LOCAL);
+                if (g_ra_ts_dl) {
+                   struct leap_ra_tsdev *(*p_setup)(const char *, int) = dlsym(g_ra_ts_dl, "ts_setup");
+                   g_ra_ts_read = dlsym(g_ra_ts_dl, "ts_read");
+                   if (p_setup && g_ra_ts_read) {
+                      g_ra_ts_dev = p_setup(NULL, 1);
+                      if (!g_ra_ts_dev && access("/dev/input/event1", R_OK) == 0)
+                         g_ra_ts_dev = p_setup("/dev/input/event1", 1);
+                   }
+                }
+             }
+             if (g_ra_ts_dev && g_ra_ts_read) {
+                struct leap_ra_sample s;
+                int guard = 0;
+                while (guard++ < 32 && g_ra_ts_read(g_ra_ts_dev, &s, 1) == 1) {
+                   if (s.pressure > 0) {
+                      g_ra_ts_x = (s.x < 0) ? 0 : (s.x > 319 ? 319 : s.x);
+                      g_ra_ts_y = (s.y < 0) ? 0 : (s.y > 239 ? 239 : s.y);
+                      g_ra_ts_down = true;
+                   } else {
+                      g_ra_ts_down = false;
+                   }
+                }
+             }
+          }
+          static int16_t leap_ra_pointer_state(unsigned id) {
+             switch (id) {
+                case RETRO_DEVICE_ID_POINTER_X:
+                   return (int16_t)(((g_ra_ts_x * 65534) / 319) - 32767);
+                case RETRO_DEVICE_ID_POINTER_Y:
+                   return (int16_t)(((g_ra_ts_y * 65534) / 239) - 32767);
+                case RETRO_DEVICE_ID_POINTER_PRESSED:
+                   return g_ra_ts_down ? 1 : 0;
+             }
+             return 0;
+          }
+          '''
+                  lri = lri_orig
+                  m_poll0 = re.search(r"(static\s+void\s+linuxraw_input_poll\s*\([^)]*\)\s*\{)", lri, re.S)
+                  m_st0   = re.search(r"(static\s+int16_t\s+linuxraw_input_state\s*\(([^)]*)\)\s*\{)", lri, re.S)
+                  if m_poll0:
+                      ins_top = min(m_poll0.start(), m_st0.start()) if m_st0 else m_poll0.start()
+                      lri = lri[:ins_top] + ts_helper + "\n" + lri[ins_top:]
+                      m_poll = re.search(r"(static\s+void\s+linuxraw_input_poll\s*\([^)]*\)\s*\{)", lri, re.S)
+                      lri = lri[:m_poll.end()] + "\n   leap_ra_poll_tslib();" + lri[m_poll.end():]
+                      m_st_fn = re.search(r"(static\s+int16_t\s+linuxraw_input_state\s*\(([^)]*)\)\s*\{)", lri, re.S)
+                      if m_st_fn:
+                          st_args = [a.strip() for a in m_st_fn.group(2).split(",") if a.strip()]
+                          if len(st_args) >= 4:
+                              dev_var = re.search(r"([A-Za-z_]\w*)\s*$", st_args[-3]).group(1)
+                              id_var  = re.search(r"([A-Za-z_]\w*)\s*$", st_args[-1]).group(1)
+                              hook = f"\n   if ((({dev_var} & 0xff) == RETRO_DEVICE_POINTER) && g_ra_ts_dev) return leap_ra_pointer_state({id_var});"
+                              lri = lri[:m_st_fn.end()] + hook + lri[m_st_fn.end():]
+                      open(lr_in_path, "w", encoding="utf-8").write(lri)
+                      rc = subprocess.call(a9_cc_base + ["-O3", "-c", lr_in_path, "-o", "/tmp/lri_preflight.o"])
+                      if os.path.exists("/tmp/lri_preflight.o"):
+                          os.unlink("/tmp/lri_preflight.o")
+                      if rc == 0:
+                          print("[RetroArch] Added & pre-flight compiled native libts.so.0 touchscreen RETRO_DEVICE_POINTER support in linuxraw_input.c")
+                      else:
+                          open(lr_in_path, "w", encoding="utf-8").write(lri_orig)
+                          print("[RetroArch] Reverted optional linuxraw_input.c tslib patch (core tslib remains active)")
+          PY_RA_PATCH
+
+          # 7. Compile & Link Full RetroArch v1.9.7 Binary
+          make -j"$(nproc)" V=1 2>&1 | tee -a /work/build_retroarch_vr5.log
+
+          cp -f /work/ra_src/retroarch /work/out_pkg/retroarch
+
+          # 8. Strict Binary Audit Gate (Zero NEON, Zero Active d16-d31, GLIBC <= 2.18, Exact DT_NEEDED)
+          {
+            echo ""
+            echo "=== FINAL RETROARCH VR5 BINARY AUDIT (PRE-STRIP) ==="
+            arm-linux-gnueabi-readelf -A /work/out_pkg/retroarch
+            echo "--- DT_NEEDED Shared Libraries: ---"
+            arm-linux-gnueabi-readelf -d /work/out_pkg/retroarch | grep -E "NEEDED|RPATH|RUNPATH" || true
+            echo "--- Exported VR5 Host Coexistence Symbol: ---"
+            arm-linux-gnueabi-nm -D --defined-only /work/out_pkg/retroarch | grep "leap_vr5_host_get_egl"
+
+            python3 - << 'AUDIT_PY'
+          import re, subprocess, sys
+          p = subprocess.Popen(["arm-linux-gnueabi-objdump", "-d", "/work/out_pkg/retroarch"], stdout=subprocess.PIPE)
+          neon_re = re.compile(r"^(vld[1-4]|vst[1-4]|vqadd|vqsub|vqdmul|vpadd|vmax\.|vmin\.|vcgt\.|vceq\.|vshl\.|vshr\.|vmul\.i|vadd\.i|vsub\.i)\b")
+          d16_re  = re.compile(r"\bd(1[6-9]|2[0-9]|3[01])\b")
+          fn_re   = re.compile(r"^[0-9a-fA-F]+\s+<([^>]+)>:")
+          cur_fn, neon_hits, d16_real = "<unknown>", [], []
+          for raw in p.stdout:
+              ln = raw.decode("utf-8", "replace")
+              m = fn_re.match(ln)
+              if m:
+                  cur_fn = m.group(1)
+                  continue
+              cols = ln.split("\t")
+              if len(cols) < 3:
+                  continue
+              mnem = cols[2].strip()
+              oper = cols[3].split(";")[0].strip() if len(cols) >= 4 else ""
+              if (".word" in mnem) or (".short" in mnem) or (".byte" in mnem):
+                  continue
+              if neon_re.search(mnem) and len(neon_hits) < 20:
+                  neon_hits.append(f"[{cur_fn}] {mnem} {oper}")
+              if mnem.startswith("v") and d16_re.search(oper) and not any(k in cur_fn.lower() for k in ("unwind", "restore_non_core_regs")) and len(d16_real) < 20:
+                  d16_real.append(f"[{cur_fn}] {mnem} {oper}")
+          p.wait()
+          if neon_hits:
+              print("FATAL NEON DETECTED:\n" + "\n".join(neon_hits)); sys.exit(1)
+          print("PASS: Zero NEON SIMD instructions in retroarch!")
+          if d16_real:
+              print("FATAL UPPER VFP d16-d31 DETECTED:\n" + "\n".join(d16_real)); sys.exit(1)
+          print("PASS: Zero active d16-d31 VFP registers (100% VFPv3-D16 clean)!")
+          AUDIT_PY
+
+            HI_GLIBC=$(arm-linux-gnueabi-objdump -T /work/out_pkg/retroarch | grep -E "GLIBC_2\.(19|[2-9][0-9])" || true)
+            if [ -n "$HI_GLIBC" ]; then
+              echo "FATAL: GLIBC > 2.18 symbols found:"
+              echo "$HI_GLIBC"
+              exit 1
+            fi
+            echo "PASS: 100% GLIBC 2.18 compatible!"
+            arm-linux-gnueabi-strip --strip-unneeded /work/out_pkg/retroarch
+            arm-linux-gnueabi-nm -D --defined-only /work/out_pkg/retroarch | grep "leap_vr5_host_get_egl" >/dev/null
+            echo "PASS: Post-strip .dynsym retains leap_vr5_host_get_egl!"
+            ls -lh /work/out_pkg/retroarch
+          } >> /work/retroarch_vr5_build_audit.txt
+          tail -n 35 /work/retroarch_vr5_build_audit.txt
+          DOCKER_EOF
+
+          # 9. Package Safe Atomic Installer & 1-Command Stock Rollback Scripts
+          cat << 'INST_EOF' > out_pkg/install_vr5_retroarch.sh
+          #!/bin/sh
+          set -e
+          SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+          NEW_RA="$SCRIPT_DIR/retroarch"
+          CFG="/configs/.config/retroarch/retroarch.cfg"
+
+          if [ ! -f "$NEW_RA" ]; then
+            echo "ERROR: retroarch binary not found at $NEW_RA"
+            exit 1
+          fi
+
+          if [ -f /usr/bin/retroarch ] && [ ! -f /usr/bin/retroarch.stock_bak ]; then
+            cp -a /usr/bin/retroarch /usr/bin/retroarch.stock_bak
+            echo "[BACKUP] Saved stock binary -> /usr/bin/retroarch.stock_bak"
+          fi
+
+          cp -f "$NEW_RA" /usr/bin/retroarch.vr5.tmp
+          chmod 755 /usr/bin/retroarch.vr5.tmp
+          mv -f /usr/bin/retroarch.vr5.tmp /usr/bin/retroarch
+          echo "[INSTALL] Installed VR5-native /usr/bin/retroarch"
+
+          mkdir -p /configs/.config/retroarch/vr5_cache_v50
+          rm -rf /configs/.config/retroarch/DSperate/vr5_cache 2>/dev/null || true
+
+          if [ -f "$CFG" ]; then
+            if [ ! -f "${CFG}.stock_bak" ]; then
+              cp -a "$CFG" "${CFG}.stock_bak"
+              echo "[BACKUP] Saved stock config -> ${CFG}.stock_bak"
+            fi
+            set_cfg() {
+              key="$1"; val="$2"
+              if grep -q "^${key} " "$CFG"; then
+                sed -i "s|^${key} = .*|${key} = \"${val}\"|" "$CFG"
+              else
+                echo "${key} = \"${val}\"" >> "$CFG"
+              fi
+            }
+            set_cfg "video_driver" "gl"
+            set_cfg "video_context_driver" "vr5"
+            set_cfg "video_threaded" "false"
+            set_cfg "video_vsync" "false"
+            set_cfg "video_refresh_rate" "59.826100"
+            echo "[CONFIG] Updated $CFG -> video_driver=\"gl\", video_context_driver=\"vr5\", 59.8261 Hz"
+          fi
+
+          # Immediately restore fb0 (and blank fb1/fb2) in case a prior probe left fb1 active
+          echo 1 > /sys/devices/platform/lf2000-fb.0/graphics/fb1/blank 2>/dev/null || true
+          echo 1 > /sys/devices/platform/lf2000-fb.0/graphics/fb2/blank 2>/dev/null || true
+          echo 0 > /sys/devices/platform/lf2000-fb.0/graphics/fb0/blank 2>/dev/null || true
+
+          sync
+          echo "[DONE] Launch any game from GMenuNX! (1st launch builds /configs/.config/retroarch/vr5_cache_v50 in ~5s; warm launches take <0.15s)"
+          INST_EOF
+
+          cat << 'REST_EOF' > out_pkg/restore_stock_retroarch.sh
+          #!/bin/sh
+          set -e
+          if [ -f /usr/bin/retroarch.stock_bak ]; then
+            cp -f /usr/bin/retroarch.stock_bak /usr/bin/retroarch.restore.tmp
+            chmod 755 /usr/bin/retroarch.restore.tmp
+            mv -f /usr/bin/retroarch.restore.tmp /usr/bin/retroarch
+            echo "[RESTORED] /usr/bin/retroarch from /usr/bin/retroarch.stock_bak"
+          fi
+          if [ -f /configs/.config/retroarch/retroarch.cfg.stock_bak ]; then
+            cp -f /configs/.config/retroarch/retroarch.cfg.stock_bak /configs/.config/retroarch/retroarch.cfg
+            echo "[RESTORED] /configs/.config/retroarch/retroarch.cfg"
+          fi
+          echo 1 > /sys/devices/platform/lf2000-fb.0/graphics/fb1/blank 2>/dev/null || true
+          echo 1 > /sys/devices/platform/lf2000-fb.0/graphics/fb2/blank 2>/dev/null || true
+          echo 0 > /sys/devices/platform/lf2000-fb.0/graphics/fb0/blank 2>/dev/null || true
+          sync
+          echo "[DONE] Stock RetroArch restored."
+          REST_EOF
+
+          chmod +x out_pkg/install_vr5_retroarch.sh out_pkg/restore_stock_retroarch.sh
+
+      - name: Upload Native VR5-GLES2 RetroArch Bundle + Build Audit
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: leapstergs_retroarch_v197_vr5_native_gles2
+          path: |
+            out_pkg/retroarch
+            out_pkg/install_vr5_retroarch.sh
+            out_pkg/restore_stock_retroarch.sh
+            retroarch_vr5_build_audit.txt
+            build_retroarch_vr5.log
