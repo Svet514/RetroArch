@@ -1,4 +1,4 @@
-name: Build Native VR5-GLES2 RetroArch v1.9.7 v4 for LeapsterGS (GLSL Stock Shaders + TTY-Free Evdev/Tslib Input)
+name: Build Native VR5-GLES2 RetroArch v1.9.7 v5 for LeapsterGS (WinSCP Auto-Config + GLSL Stock Shaders + TTY-Free Evdev)
 
 on:
   workflow_dispatch:
@@ -1052,6 +1052,100 @@ jobs:
             return true;
           }
 
+          /* Zero-script WinSCP drop-in auto-config: ensures retroarch.cfg uses gl + vr5 + single-thread before main() */
+          static bool vr5_line_matches_key(const char *ln, const char *key) {
+            size_t klen = strlen(key);
+            while (*ln == ' ' || *ln == '\t') ++ln;
+            if (strncmp(ln, key, klen) != 0) return false;
+            ln += klen;
+            while (*ln == ' ' || *ln == '\t') ++ln;
+            return (*ln == '=');
+          }
+
+          static void vr5_ensure_cfg_for_winscp(const char *cfg_path) {
+            static const struct { const char *k; const char *v; } k_req[5] = {
+              { "video_driver",         "gl" },
+              { "video_context_driver", "vr5" },
+              { "video_threaded",       "false" },
+              { "video_vsync",          "false" },
+              { "video_refresh_rate",   "59.826100" }
+            };
+            FILE *fi = fopen(cfg_path, "r");
+            if (!fi) return;
+            bool exact[5] = { false, false, false, false, false };
+            char line[1024];
+            while (fgets(line, sizeof(line), fi)) {
+              for (int i = 0; i < 5; ++i) {
+                if (vr5_line_matches_key(line, k_req[i].k)) {
+                  char pat[96];
+                  snprintf(pat, sizeof(pat), "\"%s\"", k_req[i].v);
+                  exact[i] = (strstr(line, pat) != NULL);
+                }
+              }
+            }
+            if (exact[0] && exact[1] && exact[2] && exact[3] && exact[4]) {
+              fclose(fi);
+              return;
+            }
+
+            /* Save one-time stock backup before first auto-update */
+            char bak_path[320];
+            snprintf(bak_path, sizeof(bak_path), "%s.stock_bak", cfg_path);
+            if (access(bak_path, F_OK) != 0) {
+              rewind(fi);
+              FILE *fb = fopen(bak_path, "w");
+              if (fb) {
+                while (fgets(line, sizeof(line), fi)) fputs(line, fb);
+                fclose(fb);
+              }
+            }
+
+            rewind(fi);
+            char tmp_path[320];
+            snprintf(tmp_path, sizeof(tmp_path), "%s.vr5tmp", cfg_path);
+            FILE *fo = fopen(tmp_path, "w");
+            if (!fo) { fclose(fi); return; }
+
+            bool seen[5] = { false, false, false, false, false };
+            while (fgets(line, sizeof(line), fi)) {
+              int hit = -1;
+              for (int i = 0; i < 5; ++i) {
+                if (vr5_line_matches_key(line, k_req[i].k)) { hit = i; break; }
+              }
+              if (hit >= 0) {
+                if (!seen[hit]) {
+                  fprintf(fo, "%s = \"%s\"\n", k_req[hit].k, k_req[hit].v);
+                  seen[hit] = true;
+                }
+              } else {
+                fputs(line, fo);
+              }
+            }
+            for (int i = 0; i < 5; ++i) {
+              if (!seen[i]) fprintf(fo, "%s = \"%s\"\n", k_req[i].k, k_req[i].v);
+            }
+            fclose(fi);
+            if (fflush(fo) == 0 && fclose(fo) == 0) {
+              if (rename(tmp_path, cfg_path) != 0) unlink(tmp_path);
+            } else {
+              fclose(fo);
+              unlink(tmp_path);
+            }
+          }
+
+          __attribute__((constructor))
+          static void vr5_winscp_autoconfig_ctor(void) {
+            const char *keep = getenv("VR5_KEEP_CFG");
+            if (keep && keep[0] == '1') return;
+            if (access("/dev/ogl_vr5", R_OK | W_OK) != 0 ||
+                access("/opt/vr5_gl/glibc_bridge/libdl.so.0", R_OK) != 0)
+              return;
+            if (access("/configs/.config/retroarch", W_OK) == 0) {
+              mkdir("/configs/.config/retroarch/vr5_cache_v50", 0755);
+              vr5_ensure_cfg_for_winscp("/configs/.config/retroarch/retroarch.cfg");
+            }
+          }
+
           __attribute__((visibility("default"), used))
           int leap_vr5_host_get_egl(void **out_dpy, void **out_surf, void **out_cfg, void **out_ctx) {
             if (!g_vr5_inited) return 0;
@@ -2031,7 +2125,7 @@ jobs:
           print("[RetroArch] Updated Makefile.common & Makefile (prepended libleap_shim.a before -lm, isolated sdl_gl_ctx.o & *neon*.o)")
 
           # 6f. Upgrade input/drivers/linuxraw_input.c to TTY-free /dev/input/event* (evdev) + libts.so.0 touchscreen pointer
-          #     Eliminates fatal `!isatty(0)` / `linux_terminal_disable_input()` exit when launched from GMenuNX or SSH!
+          #     Introspects struct linuxraw_input directly (no hardcoded ->joypad in RetroArch v1.9.7!)
           lr_in_path = os.path.join(ra_root, "input/drivers/linuxraw_input.c")
           assert os.path.exists(lr_in_path), "Missing input/drivers/linuxraw_input.c!"
           lri = open(lr_in_path, "r", encoding="utf-8", errors="replace").read()
@@ -2080,8 +2174,14 @@ jobs:
               new_body = new_body_fn(m_fn.group(2), old_body)
               return src[:b_open + 1] + "\n" + new_body + "\n" + src[b_close:]
 
-          m_struct = re.search(r"\}\s*linuxraw_input_t\s*;", lri)
-          assert m_struct, "linuxraw_input_t typedef not found in linuxraw_input.c!"
+          m_st_open = re.search(r"\bstruct\s+linuxraw_input\s*\{", lri)
+          m_struct  = re.search(r"\}\s*linuxraw_input_t\s*;", lri)
+          assert m_st_open and m_struct, "struct linuxraw_input / linuxraw_input_t not found in linuxraw_input.c!"
+          struct_def_txt = lri[m_st_open.start():m_struct.end()]
+          has_joypad_field = bool(re.search(r"\bjoypad\s*;", struct_def_txt))
+
+          # Check if upstream file declares any static linuxraw_input_t* global pointer (e.g. g_linuxraw)
+          glob_ptrs = re.findall(r"static\s+(?:struct\s+linuxraw_input|linuxraw_input_t)\s*\*\s*([A-Za-z_]\w*)\b", lri)
 
           evdev_ts_block = r"""
           #include <dirent.h>
@@ -2161,7 +2261,8 @@ jobs:
           static struct leap_ra_tsdev *g_ra_ts_dev = NULL;
           static int (*g_ra_ts_read)(struct leap_ra_tsdev *, struct leap_ra_sample *, int) = NULL;
           static int (*g_ra_ts_close)(struct leap_ra_tsdev *) = NULL;
-          static bool g_ra_ts_inited = false, g_ra_ts_down = false;
+          static bool g_ra_ts_inited = false, g_ra_ts_down = false, g_ra_ts_raw_down = false;
+          static unsigned g_ra_ts_rel_debounce = 0;
           static int g_ra_ts_x = 160, g_ra_ts_y = 120;
 
           static void leap_ra_init_tslib(void)
@@ -2200,6 +2301,8 @@ jobs:
              g_ra_ts_close = NULL;
              g_ra_ts_inited = false;
              g_ra_ts_down = false;
+             g_ra_ts_raw_down = false;
+             g_ra_ts_rel_debounce = 0;
           }
 
           static void leap_ra_poll_tslib(void)
@@ -2210,17 +2313,31 @@ jobs:
              {
                 struct leap_ra_sample s;
                 int guard = 0;
+                bool saw_press = false;
                 while (guard++ < 32 && g_ra_ts_read(g_ra_ts_dev, &s, 1) == 1)
                 {
                    if (s.pressure > 0)
                    {
                       g_ra_ts_x = (s.x < 0) ? 0 : (s.x > 319 ? 319 : s.x);
                       g_ra_ts_y = (s.y < 0) ? 0 : (s.y > 239 ? 239 : s.y);
-                      g_ra_ts_down = true;
+                      g_ra_ts_raw_down = true;
+                      saw_press = true;
                    }
                    else
-                      g_ra_ts_down = false;
+                      g_ra_ts_raw_down = false;
                 }
+                if (g_ra_ts_raw_down || saw_press)
+                {
+                   g_ra_ts_down = true;
+                   g_ra_ts_rel_debounce = g_ra_ts_raw_down ? 2u : 1u;
+                }
+                else if (g_ra_ts_rel_debounce > 0u)
+                {
+                   --g_ra_ts_rel_debounce;
+                   g_ra_ts_down = true;
+                }
+                else
+                   g_ra_ts_down = false;
              }
           }
 
@@ -2242,27 +2359,48 @@ jobs:
           lri = lri[:m_struct.end()] + "\n" + evdev_ts_block + "\n" + lri[m_struct.end():]
 
           def make_init_body(args_str, old_body):
-              jp_arg = re.search(r"([A-Za-z_]\w*)\s*$", args_str.strip()).group(1)
-              m_jp_init = re.search(r"linuxraw->joypad\s*=\s*[^;]+;", old_body)
-              jp_stmt = m_jp_init.group(0) if m_jp_init else f"linuxraw->joypad = input_joypad_init_driver({jp_arg}, linuxraw);"
+              m_ja = re.search(r"([A-Za-z_]\w*)\s*$", args_str.strip()) if args_str.strip() != "void" else None
+              vcast_jp = f"   (void){m_ja.group(1)};\n" if m_ja else ""
+              extra_lines = []
+              for gp in glob_ptrs:
+                  if re.search(rf"\b{re.escape(gp)}\s*=", old_body):
+                      extra_lines.append(f"   {gp} = linuxraw;")
+              if has_joypad_field:
+                  m_jp_init = re.search(r"([A-Za-z_]\w*)->joypad\s*=\s*([^;]+);", old_body)
+                  if m_jp_init:
+                      rhs = re.sub(rf"\b{re.escape(m_jp_init.group(1))}\b", "linuxraw", m_jp_init.group(2))
+                      extra_lines.append(f"   linuxraw->joypad = {rhs};")
+              extra_c = ("\n".join(extra_lines) + "\n") if extra_lines else ""
               return (
-                  f"   (void){jp_arg};\n"
+                  f"{vcast_jp}"
                   "   linuxraw_input_t *linuxraw = (linuxraw_input_t*)calloc(1, sizeof(*linuxraw));\n"
                   "   if (!linuxraw)\n"
                   "      return NULL;\n"
                   "   input_keymaps_init_keyboard_lut(rarch_key_map_linux);\n"
                   "   leap_evdev_open_all();\n"
                   "   leap_ra_init_tslib();\n"
-                  f"   {jp_stmt}\n"
+                  f"{extra_c}"
                   "   return linuxraw;"
               )
 
           def make_poll_body(args_str, old_body):
-              m_da = re.search(r"([A-Za-z_]\w*)\s*$", args_str.split(",")[-1].strip())
+              p_parts = [a.strip() for a in args_str.split(",") if a.strip() and a.strip() != "void"]
+              vcasts_extra = []
+              for pp in p_parts[:-1]:
+                  mp = re.search(r"([A-Za-z_]\w*)\s*$", pp)
+                  if mp:
+                      vcasts_extra.append(f"   (void){mp.group(1)};")
+              m_da = re.search(r"([A-Za-z_]\w*)\s*$", p_parts[-1]) if p_parts else None
               d_arg = m_da.group(1) if m_da else "data"
-              m_jp_poll = re.search(r"if\s*\(\s*linuxraw->joypad\s*\)\s*[^;]+;", old_body)
-              jp_poll = m_jp_poll.group(0) if m_jp_poll else "if (linuxraw->joypad) linuxraw->joypad->poll();"
+              jp_poll = ""
+              if has_joypad_field:
+                  m_jp_poll = re.search(r"if\s*\(\s*([A-Za-z_]\w*)->joypad\s*\)\s*[^;]+;", old_body)
+                  if m_jp_poll:
+                      stmt = re.sub(rf"\b{re.escape(m_jp_poll.group(1))}\b", "linuxraw", m_jp_poll.group(0))
+                      jp_poll = f"\n   {stmt}"
+              vc_str = ("\n".join(vcasts_extra) + "\n") if vcasts_extra else ""
               return (
+                  f"{vc_str}"
                   f"   linuxraw_input_t *linuxraw = (linuxraw_input_t*){d_arg};\n"
                   "   struct input_event evs[32];\n"
                   "   int i;\n"
@@ -2281,20 +2419,28 @@ jobs:
                   "         }\n"
                   "      }\n"
                   "   }\n"
-                  "   leap_ra_poll_tslib();\n"
-                  f"   {jp_poll}"
+                  f"   leap_ra_poll_tslib();{jp_poll}"
               )
 
           def make_free_body(args_str, old_body):
-              m_da = re.search(r"([A-Za-z_]\w*)\s*$", args_str.split(",")[-1].strip())
+              p_parts = [a.strip() for a in args_str.split(",") if a.strip() and a.strip() != "void"]
+              m_da = re.search(r"([A-Za-z_]\w*)\s*$", p_parts[-1]) if p_parts else None
               d_arg = m_da.group(1) if m_da else "data"
-              m_jp_free = re.search(r"if\s*\(\s*linuxraw->joypad\s*\)\s*[^;]+;", old_body)
-              jp_free = m_jp_free.group(0) if m_jp_free else "if (linuxraw->joypad) linuxraw->joypad->destroy();"
+              extra_lines = []
+              if has_joypad_field:
+                  m_jp_free = re.search(r"if\s*\(\s*([A-Za-z_]\w*)->joypad\s*\)\s*[^;]+;", old_body)
+                  if m_jp_free:
+                      stmt = re.sub(rf"\b{re.escape(m_jp_free.group(1))}\b", "linuxraw", m_jp_free.group(0))
+                      extra_lines.append(f"   {stmt}")
+              for gp in glob_ptrs:
+                  if re.search(rf"\b{re.escape(gp)}\s*=", old_body):
+                      extra_lines.append(f"   {gp} = NULL;")
+              extra_c = ("\n".join(extra_lines) + "\n") if extra_lines else ""
               return (
                   f"   linuxraw_input_t *linuxraw = (linuxraw_input_t*){d_arg};\n"
                   "   if (!linuxraw)\n"
                   "      return;\n"
-                  f"   {jp_free}\n"
+                  f"{extra_c}"
                   "   leap_evdev_close_all();\n"
                   "   leap_ra_close_tslib();\n"
                   "   free(linuxraw);"
@@ -2327,7 +2473,7 @@ jobs:
           nm_lri = subprocess.check_output(["arm-linux-gnueabi-nm", "/tmp/lri_preflight.o"]).decode("utf-8", "replace")
           os.unlink("/tmp/lri_preflight.o")
           assert "isatty" not in nm_lri and "linux_terminal_disable_input" not in nm_lri, f"TTY dependency remained in linuxraw_input.o:\n{nm_lri}"
-          print("[RetroArch] Upgraded & verified TTY-free evdev (/dev/input/event*) + libts.so.0 linuxraw_input.c (zero TTY/KDGKBMODE deps)")
+          print(f"[RetroArch] Upgraded & verified TTY-free evdev + libts.so.0 linuxraw_input.c (has_joypad_field={has_joypad_field})")
           PY_RA_PATCH
 
           # 7. Compile & Link Full RetroArch v1.9.7 Binary
@@ -2438,7 +2584,6 @@ jobs:
             set_cfg "video_vsync" "false"
             set_cfg "video_refresh_rate" "59.826100"
             set_cfg "input_driver" "linuxraw"
-            set_cfg "input_joypad_driver" "linuxraw"
             echo "[CONFIG] Updated $CFG -> video_driver=\"gl\", video_context_driver=\"vr5\", 59.8261 Hz"
           fi
 
