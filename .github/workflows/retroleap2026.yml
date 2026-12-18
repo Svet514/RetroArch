@@ -1,4 +1,4 @@
-name: Build Native VR5-GLES2 RetroArch v1.9.7 v7.1 for LeapsterGS (Direct VFP /dev/fb0 Fast-Path + 1.5MB VMEM Diet + Black Menu + S16 ALSA + Physical Pen-Up)
+name: Build Native VR5-GLES2 RetroArch v1.9.7 v7.2 for LeapsterGS (Active Direct VFP /dev/fb0 Fast-Path + Per-Unit Black Menu + 1.5MB VMEM Diet + S16 ALSA)
 
 on:
   workflow_dispatch:
@@ -786,17 +786,22 @@ jobs:
           static unsigned g_fb0_line_len    = 640u;
           static unsigned g_fb0_yoffset_cur = 0xFFFFFFFFu;
           static bool     g_need_fb0_lock   = true;
-          static bool     g_vr5_in_menu     = false;
-          static bool     g_sw_direct_live  = false;
-          static unsigned g_sw_prev_w       = 0u;
-          static unsigned g_sw_prev_h       = 0u;
-          static GLuint   g_vr5_bound_tex2d = 0u;
-          static GLuint   g_vr5_core_tex0   = 0u;
+          static bool     g_vr5_in_menu      = false;
+          static bool     g_vr5_menu_cleared = false;
+          static bool     g_sw_direct_live   = false;
+          static bool     g_force_gl_shaders = false;
+          static bool     g_have_paused_fb0  = false;
+          static unsigned g_sw_prev_w        = 0u;
+          static unsigned g_sw_prev_h        = 0u;
+          static unsigned g_vr5_active_unit  = 0u;
+          static GLuint   g_vr5_bound_tex2d[32];
+          static GLuint   g_vr5_core_tex0    = 0u;
+          static uint16_t g_paused_fb0_565[320 * 240] __attribute__((aligned(8)));
           static uint16_t g_sw_x_lut[320];
-          static unsigned g_sw_x_lut_w      = 0u;
+          static unsigned g_sw_x_lut_w       = 0u;
           static struct fb_var_screeninfo g_saved_fb0_var;
           static struct fb_var_screeninfo g_game_fb0_var;
-          static bool     g_have_fb0_var   = false;
+          static bool     g_have_fb0_var    = false;
 
           static uint8_t  g_sub_lx[256];
           static uint8_t  g_sub_ly[256];
@@ -817,6 +822,7 @@ jobs:
           void vr5_bridge_set_menu_active(bool active);
           void vr5_bridge_set_core_tex(unsigned tex_id);
           bool vr5_bridge_can_direct_sw(void);
+          bool vr5_bridge_force_gl_shaders(void);
           void vr5_bridge_seed_core_tex_from_fb0(unsigned tex_id, unsigned tex_w, unsigned tex_h);
           bool vr5_bridge_present_sw_frame(const void *frame, unsigned width, unsigned height, unsigned pitch, unsigned bpp_bytes);
           static inline void vr5_ensure_ra_ctx_and_fbo(void);
@@ -856,20 +862,44 @@ jobs:
             if (real_glBindFramebuffer)
               real_glBindFramebuffer(target, framebuffer);
           }}''')
+              elif name == "glActiveTexture":
+                  fn_defs.append(rf'''GL_APICALL void GL_APIENTRY glActiveTexture({args_raw}) {{
+            vr5_ensure_ra_ctx_and_fbo();
+            if (!g_in_hw_core && {args[0][1]} >= GL_TEXTURE0 && {args[0][1]} < (GL_TEXTURE0 + 32u))
+              g_vr5_active_unit = (unsigned)({args[0][1]} - GL_TEXTURE0);
+            if (real_glActiveTexture) real_glActiveTexture({call_args});
+          }}''')
               elif name == "glBindTexture":
                   fn_defs.append(rf'''GL_APICALL void GL_APIENTRY glBindTexture({args_raw}) {{
             vr5_ensure_ra_ctx_and_fbo();
             if (!g_in_hw_core && {args[0][1]} == GL_TEXTURE_2D)
-              g_vr5_bound_tex2d = {args[1][1]};
+              g_vr5_bound_tex2d[g_vr5_active_unit & 31u] = {args[1][1]};
             if (real_glBindTexture) real_glBindTexture({call_args});
+          }}''')
+              elif name == "glDeleteTextures":
+                  fn_defs.append(rf'''GL_APICALL void GL_APIENTRY glDeleteTextures({args_raw}) {{
+            vr5_ensure_ra_ctx_and_fbo();
+            if (!g_in_hw_core && {args[0][1]} > 0 && {args[1][1]}) {{
+              for (GLsizei _i = 0; _i < {args[0][1]}; ++_i) {{
+                GLuint _dt = {args[1][1]}[_i];
+                if (_dt != 0u) {{
+                  for (unsigned _u = 0u; _u < 32u; ++_u)
+                    if (g_vr5_bound_tex2d[_u] == _dt) g_vr5_bound_tex2d[_u] = 0u;
+                }}
+              }}
+            }}
+            if (real_glDeleteTextures) real_glDeleteTextures({call_args});
           }}''')
               elif name in ("glDrawArrays", "glDrawElements"):
                   fn_defs.append(rf'''GL_APICALL void GL_APIENTRY {name}({args_raw}) {{
             if (!g_in_hw_core && g_vr5_in_menu && g_vr5_core_tex0 != 0u &&
-                g_vr5_bound_tex2d == g_vr5_core_tex0 && g_ra_bound_fbo == 0u) {{
+                g_vr5_bound_tex2d[0] == g_vr5_core_tex0 && g_ra_bound_fbo == 0u) {{
               vr5_ensure_ra_ctx_and_fbo();
-              if (real_glClearColor) real_glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
-              if (real_glClear) real_glClear(GL_COLOR_BUFFER_BIT);
+              if (!g_vr5_menu_cleared) {{
+                if (real_glClearColor) real_glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+                if (real_glClear) real_glClear(GL_COLOR_BUFFER_BIT);
+                g_vr5_menu_cleared = true;
+              }}
               return;
             }}
             vr5_ensure_ra_ctx_and_fbo();
@@ -1218,33 +1248,39 @@ jobs:
           }
 
           static void vr5_ensure_cfg_for_winscp(const char *cfg_path) {
-            enum { K_REQ_N = 9 };
-            static const struct { const char *k; const char *v; } k_req[K_REQ_N] = {
-              { "video_driver",            "gl" },
-              { "video_context_driver",    "vr5" },
-              { "video_threaded",          "false" },
-              { "video_vsync",             "false" },
-              { "video_refresh_rate",      "59.826100" },
-              { "video_gpu_screenshot",    "false" },
-              { "menu_pause_libretro",     "true" },
-              { "audio_out_rate",          "44100" },
-              { "audio_resampler_quality", "1" }
+            /* Note: audio_volume is intentionally NOT touched so user attenuation settings (e.g. -36 dB) persist */
+            enum { K_REQ_N = 11 };
+            static const struct { const char *k; const char *v; const char *match_pat; } k_req[K_REQ_N] = {
+              { "video_driver",             "gl",        "\"gl\"" },
+              { "video_context_driver",     "vr5",       "\"vr5\"" },
+              { "video_threaded",           "false",     "\"false\"" },
+              { "video_vsync",              "false",     "\"false\"" },
+              { "video_refresh_rate",       "59.826100", "\"59.826" },
+              { "video_gpu_screenshot",     "false",     "\"false\"" },
+              { "menu_pause_libretro",      "true",      "\"true\"" },
+              { "menu_rgui_transparency",   "false",     "\"false\"" },
+              { "menu_framebuffer_opacity", "1.000000",  "\"1.000" },
+              { "audio_out_rate",           "44100",     "\"44100\"" },
+              { "audio_resampler_quality",  "1",         "\"1\"" }
             };
             FILE *fi = fopen(cfg_path, "r");
             if (!fi) return;
             bool exact[K_REQ_N];
             memset(exact, 0, sizeof(exact));
-            char line[1024];
+            bool has_adj_dups = false;
+            char line[1024], prev_line[1024];
+            prev_line[0] = '\0';
             while (fgets(line, sizeof(line), fi)) {
+              if (line[0] != '\n' && line[0] != '\r' && strcmp(line, prev_line) == 0)
+                has_adj_dups = true;
+              snprintf(prev_line, sizeof(prev_line), "%s", line);
               for (int i = 0; i < K_REQ_N; ++i) {
                 if (vr5_line_matches_key(line, k_req[i].k)) {
-                  char pat[96];
-                  snprintf(pat, sizeof(pat), "\"%s\"", k_req[i].v);
-                  exact[i] = (strstr(line, pat) != NULL);
+                  exact[i] = (strstr(line, k_req[i].match_pat) != NULL);
                 }
               }
             }
-            bool all_ok = true;
+            bool all_ok = !has_adj_dups;
             for (int i = 0; i < K_REQ_N; ++i) if (!exact[i]) all_ok = false;
             if (all_ok) {
               fclose(fi);
@@ -1271,6 +1307,7 @@ jobs:
 
             bool seen[K_REQ_N];
             memset(seen, 0, sizeof(seen));
+            prev_line[0] = '\0';
             while (fgets(line, sizeof(line), fi)) {
               int hit = -1;
               for (int i = 0; i < K_REQ_N; ++i) {
@@ -1282,7 +1319,10 @@ jobs:
                   seen[hit] = true;
                 }
               } else {
-                fputs(line, fo);
+                if (line[0] == '\n' || line[0] == '\r' || strcmp(line, prev_line) != 0) {
+                  fputs(line, fo);
+                  snprintf(prev_line, sizeof(prev_line), "%s", line);
+                }
               }
             }
             for (int i = 0; i < K_REQ_N; ++i) {
@@ -1320,6 +1360,11 @@ jobs:
             return 1;
           }
 
+          __attribute__((visibility("default"), used))
+          int leap_vr5_host_has_direct_sw(void) {
+            return (g_vr5_inited && g_fb0_map != NULL && !g_force_gl_shaders) ? 1 : 0;
+          }
+
           bool vr5_bridge_ensure_init(bool want_hw_ctx) {
             if (g_vr5_inited) {
               if (want_hw_ctx && !g_hw_ctx && p_eglCreateContext) {
@@ -1343,6 +1388,8 @@ jobs:
             g_y_flip = (yf_env && yf_env[0] == '1') ? 0 : 1;
             const char *ext_env = getenv("VR5_RA_ALLOW_GL_EXT");
             g_allow_gl_ext = (ext_env && ext_env[0] == '1');
+            const char *sh_env = getenv("VR5_RA_GL_SHADERS");
+            g_force_gl_shaders = (sh_env && sh_env[0] == '1');
 
             g_fb0_fd = open("/dev/fb0", O_RDWR);
             if (g_fb0_fd >= 0) {
@@ -1543,12 +1590,29 @@ jobs:
             }
           }
 
+          static inline const uint16_t *vr5_active_fb0_page16(void) {
+            if (!g_fb0_map || g_fb0_active_bpp != 16u || g_fb0_line_len != 640u)
+              return NULL;
+            if (g_fb0_yoffset_cur == 240u && g_fb0_map_len >= (320u * 480u * 2u))
+              return g_fb0_map + (320u * 240u);
+            return g_fb0_map;
+          }
+
           void vr5_bridge_set_menu_active(bool active) {
             if (active) {
+              if (!g_vr5_in_menu) {
+                const uint16_t *cur_p = vr5_active_fb0_page16();
+                if (cur_p) {
+                  memcpy(g_paused_fb0_565, cur_p, sizeof(g_paused_fb0_565));
+                  g_have_paused_fb0 = true;
+                }
+              }
+              g_vr5_menu_cleared = false;
               vr5_ensure_ra_ctx_and_fbo();
             } else if (g_vr5_in_menu) {
               g_sw_prev_w = 0u;
               g_sw_prev_h = 0u;
+              g_vr5_menu_cleared = false;
             }
             g_vr5_in_menu = active;
           }
@@ -1561,15 +1625,24 @@ jobs:
             return g_vr5_inited && (g_fb0_map != NULL);
           }
 
+          bool vr5_bridge_force_gl_shaders(void) {
+            return g_force_gl_shaders;
+          }
+
           void vr5_bridge_seed_core_tex_from_fb0(unsigned tex_id, unsigned tex_w, unsigned tex_h) {
-            if (!g_vr5_inited || !g_fb0_map || g_fb0_active_bpp != 16u || g_fb0_line_len != 640u)
+            if (!g_vr5_inited || !g_fb0_map)
               return;
-            if (tex_id == 0u || tex_w < 320u || tex_h < 240u || !real_glBindTexture || !real_glTexSubImage2D)
+            const uint16_t *src16 = g_have_paused_fb0 ? g_paused_fb0_565 : vr5_active_fb0_page16();
+            if (!src16 || tex_id == 0u || tex_w < 320u || tex_h < 240u || !real_glBindTexture || !real_glTexSubImage2D)
               return;
             vr5_ensure_ra_ctx_and_fbo();
+            if (real_glActiveTexture && g_vr5_active_unit != 0u) {
+              real_glActiveTexture(GL_TEXTURE0);
+              g_vr5_active_unit = 0u;
+            }
             real_glBindTexture(GL_TEXTURE_2D, (GLuint)tex_id);
-            g_vr5_bound_tex2d = (GLuint)tex_id;
-            real_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 320, 240, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, g_fb0_map);
+            g_vr5_bound_tex2d[0] = (GLuint)tex_id;
+            real_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 320, 240, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, src16);
           }
 
           void vr5_bridge_bind_hw_render(bool enable) {
@@ -1631,7 +1704,19 @@ jobs:
           bool vr5_bridge_present_sw_frame(const void *frame, unsigned width, unsigned height, unsigned pitch, unsigned bpp_bytes) {
             if (!g_vr5_inited || !g_fb0_map) return false;
             if (!frame) {
-              return g_sw_direct_live;
+              if (g_sw_direct_live)
+                return true;
+              if (g_have_paused_fb0) {
+                frame     = g_paused_fb0_565;
+                width     = 320u;
+                height    = 240u;
+                pitch     = 640u;
+                bpp_bytes = 2u;
+              } else {
+                return false;
+              }
+            } else {
+              g_have_paused_fb0 = false;
             }
             if (width == 0u || height == 0u || (bpp_bytes != 2u && bpp_bytes != 4u)) return false;
             if (pitch < width * bpp_bytes) return false;
@@ -1932,7 +2017,7 @@ jobs:
           echo "[Configure] Running ./configure $CFG_OPTS"
           ./configure $CFG_OPTS 2>&1 | tee /work/build_retroarch_vr5.log
 
-          echo "{ leap_vr5_host_get_egl; leap_vr5_host_get_touch; };" > /tmp/vr5_export.syms
+          echo "{ leap_vr5_host_get_egl; leap_vr5_host_get_touch; leap_vr5_host_has_direct_sw; };" > /tmp/vr5_export.syms
 
           # 5. Lock config.mk & config.h for VR5 GLES2 + ALSA + SDL + FreeType + RGUI (disable generic HAVE_EGL/GL3/GL1)
           python3 - << 'PY_CFGMK'
@@ -1964,7 +2049,7 @@ jobs:
           mk += (
               "\nCFLAGS += -DMESA_EGL_NO_X11_HEADERS -DEGL_NO_X11\n"
               "CXXFLAGS += -DMESA_EGL_NO_X11_HEADERS -DEGL_NO_X11\n"
-              "LDFLAGS += -Wl,--as-needed -Wl,-u,leap_vr5_host_get_egl -Wl,-u,leap_vr5_host_get_touch -Wl,--dynamic-list=/tmp/vr5_export.syms -static-libstdc++ -static-libgcc\n"
+              "LDFLAGS += -Wl,--as-needed -Wl,-u,leap_vr5_host_get_egl -Wl,-u,leap_vr5_host_get_touch -Wl,-u,leap_vr5_host_has_direct_sw -Wl,--dynamic-list=/tmp/vr5_export.syms -static-libstdc++ -static-libgcc\n"
           )
           open("/work/ra_src/config.mk", "w").write(mk)
 
@@ -2922,7 +3007,8 @@ jobs:
 
           # 6g. Upgrade gfx/drivers/gl.c (RetroArch v1.9.7) or gfx/drivers/gl2.c:
           #     1) Cut software texture ring from 4 -> 1 (saves 1.5 MB of VR5 VMEM!) & track gl->tex[0] for solid-black Quick Menu
-          #     2) Add Direct VFP /dev/fb0 software-frame fast-path in gl_frame/gl2_frame (<1.0 ms/frame, zero EGL context switch!)
+          #     2) Fix _vr5_menu_on (use menu_is_alive ONLY, never sticky gl->menu_texture_enable!) & replace stock-shader
+          #        false-positive with !_vr5_gl->fbo_inited + dynamic gl_set_shader hook so Direct VFP /dev/fb0 fires at <0.5 ms/frame!
           gl_drv_path = None
           for cand_rel in ("gfx/drivers/gl.c", "gfx/drivers/gl2.c"):
               cand_p = os.path.join(ra_root, cand_rel)
@@ -2992,6 +3078,26 @@ jobs:
               gl_txt, count=1
           )
 
+          # Hook gl_set_shader / gl2_set_shader (if present) so loading a custom user .glslp/.glsl enables GL shader path dynamically,
+          # while stock GLSL passthrough ("Stock GLSL shaders will be used.") stays on the Direct VFP /dev/fb0 fast-path!
+          m_set_sh = re.search(r"(static\s+bool\s+gl2?_set_shader\s*\(([^)]*)\)\s*\{)", gl_txt, re.S)
+          if m_set_sh:
+              sh_params = [a.strip() for a in m_set_sh.group(2).split(",") if a.strip()]
+              sh_path_arg = re.search(r"([A-Za-z_]\w*)\s*$", sh_params[-1]).group(1)
+              gl_txt = (
+                  gl_txt[:m_set_sh.end()]
+                  + f"\n   g_vr5_custom_shader_on = ({sh_path_arg} && {sh_path_arg}[0] != 0);"
+                  + gl_txt[m_set_sh.end():]
+              )
+
+          m_gl_init = re.search(r"(static\s+void\s*\*\s*gl2?_init\s*\(([^)]*)\)\s*\{)", gl_txt, re.S)
+          if m_gl_init:
+              gl_txt = (
+                  gl_txt[:m_gl_init.end()]
+                  + "\n   g_vr5_custom_shader_on = false; g_vr5_sw_fastpath_logged = false;"
+                  + gl_txt[m_gl_init.end():]
+              )
+
           # 2) Introspect gl_frame / gl2_frame & preprocessed gl_t / gl2_t + video_frame_info_t fields
           m_glf = re.search(r"(static\s+bool\s+(gl2?_frame)\s*\(([^)]*)\)\s*\{)", gl_txt, re.S)
           assert m_glf, f"static bool gl_frame/gl2_frame(...) not found in {gl_drv_path}!"
@@ -3007,6 +3113,8 @@ jobs:
           def has_fld(st_b, fld):
               return bool(re.search(r"\b" + re.escape(fld) + r"\b", st_b))
 
+          assert has_fld(vi_st_body, "menu_is_alive"), "video_frame_info_t is missing menu_is_alive!"
+
           glf_params = [a.strip() for a in m_glf.group(3).split(",") if a.strip()]
           p_names = [re.search(r"([A-Za-z_]\w*)\s*$", p).group(1) for p in glf_params]
           if len(glf_params) >= 8:
@@ -3020,15 +3128,13 @@ jobs:
               d_p, fr_p, fw_p, fh_p, pi_p, msg_p, vi_p = p_names[:7]
               fw_expr, fh_expr = fw_p, fh_p
 
-          menu_conds = []
-          if has_fld(vi_st_body, "menu_is_alive"):
-              menu_conds.append(f"({vi_p} && {vi_p}->menu_is_alive)")
-          if has_fld(gl_st_body, "menu_texture_enable"):
-              menu_conds.append("_vr5_gl->menu_texture_enable")
-          menu_expr = ("(" + " || ".join(menu_conds) + ")") if menu_conds else "false"
+          # CRITICAL v7.2 FIX: NEVER include _vr5_gl->menu_texture_enable here (it stays true permanently after menu texture init!)
+          menu_expr = f"({vi_p} && {vi_p}->menu_is_alive)"
 
           guard_conds = [
               "!_vr5_menu_on",
+              "!g_vr5_custom_shader_on",
+              "!vr5_bridge_force_gl_shaders()",
               f"(!{msg_p} || !{msg_p}[0])",
               f"((const void*){fr_p} != (const void*)RETRO_HW_FRAME_BUFFER_VALID)"
           ]
@@ -3036,26 +3142,15 @@ jobs:
               guard_conds.append("!_vr5_gl->hw_render_use")
           if has_fld(gl_st_body, "hw_render_fbo_init"):
               guard_conds.append("!_vr5_gl->hw_render_fbo_init")
+          if has_fld(gl_st_body, "fbo_inited"):
+              guard_conds.append("!_vr5_gl->fbo_inited")
           if has_fld(gl_st_body, "rotation"):
               guard_conds.append("(_vr5_gl->rotation == 0)")
           if has_fld(gl_st_body, "should_resize"):
               guard_conds.append("!_vr5_gl->should_resize")
           if has_fld(gl_st_body, "readback_enable"):
               guard_conds.append("!_vr5_gl->readback_enable")
-          if has_fld(gl_st_body, "shader") and has_fld(gl_st_body, "shader_data"):
-              sh_td_b = extract_td_body(pp_gl, "shader_backend_t")
-              if has_fld(sh_td_b, "get_current_shader"):
-                  if re.search(r"\bstruct\s+video_shader\s*\{[^}]*\bpasses\b", pp_gl, re.S):
-                      guard_conds.append(
-                          "!(_vr5_gl->shader && _vr5_gl->shader_data && _vr5_gl->shader->get_current_shader && "
-                          "_vr5_gl->shader->get_current_shader(_vr5_gl->shader_data) && "
-                          "_vr5_gl->shader->get_current_shader(_vr5_gl->shader_data)->passes > 0)"
-                      )
-                  else:
-                      guard_conds.append(
-                          "!(_vr5_gl->shader && _vr5_gl->shader_data && _vr5_gl->shader->get_current_shader && "
-                          "_vr5_gl->shader->get_current_shader(_vr5_gl->shader_data) != NULL)"
-                      )
+
           guard_expr = " && ".join(guard_conds)
           bpp_expr = "(unsigned)_vr5_gl->base_size" if has_fld(gl_st_body, "base_size") else "2u"
 
@@ -3068,21 +3163,33 @@ jobs:
 
           if has_fld(gl_st_body, "tex") and has_fld(gl_st_body, "tex_w") and has_fld(gl_st_body, "tex_h"):
               tidx_expr = "_vr5_gl->tex_index" if has_fld(gl_st_body, "tex_index") else "0"
+              rb_check = "_vr5_gl->readback_enable" if has_fld(gl_st_body, "readback_enable") else "false"
               osd_seed_stmt = (
-                  f"if (!{fr_p} && !_vr5_menu_on && ({msg_p} && {msg_p}[0]) && ({bpp_expr} == 2u)) "
+                  f"if (!{fr_p} && !_vr5_menu_on && (({msg_p} && {msg_p}[0]) || ({rb_check}))) "
                   f"vr5_bridge_seed_core_tex_from_fb0((unsigned)_vr5_gl->tex[{tidx_expr}], (unsigned)_vr5_gl->tex_w, (unsigned)_vr5_gl->tex_h);"
               )
           else:
               osd_seed_stmt = ""
+
+          has_rarch_log = ("RARCH_LOG" in gl_txt)
+          log_stmt = (
+              f'if (!g_vr5_sw_fastpath_logged && {fr_p}) {{ g_vr5_sw_fastpath_logged = true; '
+              + (f'RARCH_LOG("[VR5]: Direct VFP /dev/fb0 software fast-path engaged (%ux%u, bpp=%u, zero-GL).\\n", (unsigned)({fw_expr}), (unsigned)({fh_expr}), {bpp_expr});'
+                 if has_rarch_log else "(void)0;")
+              + " }"
+          )
 
           gl_ext_decls = (
               "#include <stdbool.h>\n#include <stdint.h>\n"
               "#ifndef RETRO_HW_FRAME_BUFFER_VALID\n"
               "#define RETRO_HW_FRAME_BUFFER_VALID ((void*)-1)\n"
               "#endif\n"
+              "static bool g_vr5_custom_shader_on = false;\n"
+              "static bool g_vr5_sw_fastpath_logged = false;\n"
               "extern void vr5_bridge_set_menu_active(bool active);\n"
               "extern void vr5_bridge_set_core_tex(unsigned tex_id);\n"
               "extern bool vr5_bridge_can_direct_sw(void);\n"
+              "extern bool vr5_bridge_force_gl_shaders(void);\n"
               "extern void vr5_bridge_seed_core_tex_from_fb0(unsigned tex_id, unsigned tex_w, unsigned tex_h);\n"
               "extern bool vr5_bridge_present_sw_frame(const void *frame, unsigned width, unsigned height, unsigned pitch, unsigned bpp_bytes);\n"
           )
@@ -3098,7 +3205,10 @@ jobs:
                    if ({guard_expr} && vr5_bridge_can_direct_sw())
                    {{
                       if (vr5_bridge_present_sw_frame({fr_p}, {fw_expr}, {fh_expr}, {pi_p}, {bpp_expr}))
+                      {{
+                         {log_stmt}
                          return true;
+                      }}
                    }}
                    {osd_seed_stmt}
                 }}
@@ -3108,7 +3218,7 @@ jobs:
           open(gl_drv_path, "w", encoding="utf-8").write(gl_txt)
           subprocess.run(a9_cc_base + ["-O3"] + strict_c_errs + ["-c", gl_drv_path, "-o", "/tmp/gl_drv_preflight.o"], check=True)
           os.unlink("/tmp/gl_drv_preflight.o")
-          print(f"[RetroArch] Upgraded & pre-flight compiled {gl_drv_path} ({gl_td}, n_tex1={n_tex1}, 1-texture 1.5MB VMEM diet + Direct VFP /dev/fb0 fast-path + black Quick Menu)")
+          print(f"[RetroArch] Upgraded & pre-flight compiled {gl_drv_path} ({gl_td}, n_tex1={n_tex1}, menu_is_alive-only + !fbo_inited Direct VFP /dev/fb0 fast-path + per-unit black Quick Menu)")
 
           # 6h. Upgrade audio/drivers/alsa.c to prefer native S16_LE over software-emulated float32 on Cortex-A9 (no NEON)
           alsa_path = os.path.join(ra_root, "audio/drivers/alsa.c")
@@ -3184,7 +3294,8 @@ jobs:
             arm-linux-gnueabi-strip --strip-unneeded /work/out_pkg/retroarch
             arm-linux-gnueabi-nm -D --defined-only /work/out_pkg/retroarch | grep "leap_vr5_host_get_egl" >/dev/null
             arm-linux-gnueabi-nm -D --defined-only /work/out_pkg/retroarch | grep "leap_vr5_host_get_touch" >/dev/null
-            echo "PASS: Post-strip .dynsym retains leap_vr5_host_get_egl & leap_vr5_host_get_touch!"
+            arm-linux-gnueabi-nm -D --defined-only /work/out_pkg/retroarch | grep "leap_vr5_host_has_direct_sw" >/dev/null
+            echo "PASS: Post-strip .dynsym retains leap_vr5_host_get_egl, leap_vr5_host_get_touch & leap_vr5_host_has_direct_sw!"
             ls -lh /work/out_pkg/retroarch
           } >> /work/retroarch_vr5_build_audit.txt
           tail -n 35 /work/retroarch_vr5_build_audit.txt
@@ -3236,6 +3347,8 @@ jobs:
             set_cfg "video_refresh_rate" "59.826100"
             set_cfg "video_gpu_screenshot" "false"
             set_cfg "menu_pause_libretro" "true"
+            set_cfg "menu_rgui_transparency" "false"
+            set_cfg "menu_framebuffer_opacity" "1.000000"
             set_cfg "audio_out_rate" "44100"
             set_cfg "audio_resampler_quality" "1"
             set_cfg "input_driver" "linuxraw"
