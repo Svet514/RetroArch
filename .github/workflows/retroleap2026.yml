@@ -1,4 +1,4 @@
-name: Build Native VR5-GLES2 RetroArch v1.9.7 v7 for LeapsterGS (Direct VFP /dev/fb0 Fast-Path + 1.5MB VMEM Diet + Black Menu + S16 ALSA + Physical Pen-Up)
+name: Build Native VR5-GLES2 RetroArch v1.9.7 v7.1 for LeapsterGS (Direct VFP /dev/fb0 Fast-Path + 1.5MB VMEM Diet + Black Menu + S16 ALSA + Physical Pen-Up)
 
 on:
   workflow_dispatch:
@@ -817,7 +817,7 @@ jobs:
           void vr5_bridge_set_menu_active(bool active);
           void vr5_bridge_set_core_tex(unsigned tex_id);
           bool vr5_bridge_can_direct_sw(void);
-          const uint16_t *vr5_bridge_get_fb0_page0(void);
+          void vr5_bridge_seed_core_tex_from_fb0(unsigned tex_id, unsigned tex_w, unsigned tex_h);
           bool vr5_bridge_present_sw_frame(const void *frame, unsigned width, unsigned height, unsigned pitch, unsigned bpp_bytes);
           static inline void vr5_ensure_ra_ctx_and_fbo(void);
           '''
@@ -858,6 +858,7 @@ jobs:
           }}''')
               elif name == "glBindTexture":
                   fn_defs.append(rf'''GL_APICALL void GL_APIENTRY glBindTexture({args_raw}) {{
+            vr5_ensure_ra_ctx_and_fbo();
             if (!g_in_hw_core && {args[0][1]} == GL_TEXTURE_2D)
               g_vr5_bound_tex2d = {args[1][1]};
             if (real_glBindTexture) real_glBindTexture({call_args});
@@ -865,12 +866,16 @@ jobs:
               elif name in ("glDrawArrays", "glDrawElements"):
                   fn_defs.append(rf'''GL_APICALL void GL_APIENTRY {name}({args_raw}) {{
             if (!g_in_hw_core && g_vr5_in_menu && g_vr5_core_tex0 != 0u &&
-                g_vr5_bound_tex2d == g_vr5_core_tex0 && g_ra_bound_fbo == 0u)
+                g_vr5_bound_tex2d == g_vr5_core_tex0 && g_ra_bound_fbo == 0u) {{
+              vr5_ensure_ra_ctx_and_fbo();
+              if (real_glClearColor) real_glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+              if (real_glClear) real_glClear(GL_COLOR_BUFFER_BIT);
               return;
+            }}
             vr5_ensure_ra_ctx_and_fbo();
             if (real_{name}) real_{name}({call_args});
           }}''')
-              elif name in ("glClear", "glViewport"):
+              elif name in ("glClear", "glViewport", "glGenTextures", "glTexImage2D", "glTexSubImage2D", "glUseProgram"):
                   fn_defs.append(rf'''GL_APICALL void GL_APIENTRY {name}({args_raw}) {{
             vr5_ensure_ra_ctx_and_fbo();
             if (real_{name}) real_{name}({call_args});
@@ -1539,7 +1544,9 @@ jobs:
           }
 
           void vr5_bridge_set_menu_active(bool active) {
-            if (g_vr5_in_menu && !active) {
+            if (active) {
+              vr5_ensure_ra_ctx_and_fbo();
+            } else if (g_vr5_in_menu) {
               g_sw_prev_w = 0u;
               g_sw_prev_h = 0u;
             }
@@ -1554,8 +1561,15 @@ jobs:
             return g_vr5_inited && (g_fb0_map != NULL);
           }
 
-          const uint16_t *vr5_bridge_get_fb0_page0(void) {
-            return (g_vr5_inited && g_fb0_map && g_fb0_active_bpp == 16u && g_fb0_line_len == 640u) ? g_fb0_map : NULL;
+          void vr5_bridge_seed_core_tex_from_fb0(unsigned tex_id, unsigned tex_w, unsigned tex_h) {
+            if (!g_vr5_inited || !g_fb0_map || g_fb0_active_bpp != 16u || g_fb0_line_len != 640u)
+              return;
+            if (tex_id == 0u || tex_w < 320u || tex_h < 240u || !real_glBindTexture || !real_glTexSubImage2D)
+              return;
+            vr5_ensure_ra_ctx_and_fbo();
+            real_glBindTexture(GL_TEXTURE_2D, (GLuint)tex_id);
+            g_vr5_bound_tex2d = (GLuint)tex_id;
+            real_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 320, 240, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, g_fb0_map);
           }
 
           void vr5_bridge_bind_hw_render(bool enable) {
@@ -2015,7 +2029,7 @@ jobs:
           dry_make = subprocess.check_output(["make", "-n", "V=1"], cwd=ra_root).decode("utf-8", "replace")
           assert ("gl2.o" in dry_make or "gfx/drivers/gl.o" in dry_make), "GLES2 gl2.o renderer missing from make plan!"
           use_griffin = ("griffin.o" in dry_make)
-          for target_src in ("retroarch.c", "gfx/video_driver.c", "gfx/drivers/gl2.c"):
+          for target_src in ("retroarch.c", "gfx/video_driver.c", "gfx/drivers/gl.c", "gfx/drivers/gl2.c"):
               for ln in dry_make.splitlines():
                   if target_src in ln and ("gcc" in ln or "cc" in ln):
                       for tok in shlex.split(ln):
@@ -2906,119 +2920,203 @@ jobs:
           assert "isatty" not in nm_lri and "linux_terminal_disable_input" not in nm_lri, f"TTY dependency remained in linuxraw_input.o:\n{nm_lri}"
           print(f"[RetroArch] Upgraded & verified TTY-free evdev + libts.so.0 linuxraw_input.c (has_joypad_field={has_joypad_field})")
 
-          # 6g. Upgrade gfx/drivers/gl2.c:
-          #     1) Cut software texture ring from 4 -> 1 (saves 1.5 MB of VR5 VMEM!) & register gl->tex[0] for solid-black Quick Menu
-          #     2) Add Direct VFP /dev/fb0 software-frame fast-path in gl2_frame (~15.5 ms/frame -> <1.0 ms/frame, zero EGL context switch!)
-          gl2_path = os.path.join(ra_root, "gfx/drivers/gl2.c")
-          assert os.path.exists(gl2_path), "Missing gfx/drivers/gl2.c!"
-          gl2_txt = open(gl2_path, "r", encoding="utf-8", errors="replace").read()
+          # 6g. Upgrade gfx/drivers/gl.c (RetroArch v1.9.7) or gfx/drivers/gl2.c:
+          #     1) Cut software texture ring from 4 -> 1 (saves 1.5 MB of VR5 VMEM!) & track gl->tex[0] for solid-black Quick Menu
+          #     2) Add Direct VFP /dev/fb0 software-frame fast-path in gl_frame/gl2_frame (<1.0 ms/frame, zero EGL context switch!)
+          gl_drv_path = None
+          for cand_rel in ("gfx/drivers/gl.c", "gfx/drivers/gl2.c"):
+              cand_p = os.path.join(ra_root, cand_rel)
+              if os.path.exists(cand_p) and (os.path.basename(cand_rel)[:-2] + ".o" in dry_make):
+                  gl_drv_path = cand_p
+                  break
+          if not gl_drv_path:
+              for cand_rel in ("gfx/drivers/gl.c", "gfx/drivers/gl2.c"):
+                  cand_p = os.path.join(ra_root, cand_rel)
+                  if os.path.exists(cand_p):
+                      gl_drv_path = cand_p
+                      break
+          assert gl_drv_path, "Missing gfx/drivers/gl.c (and gfx/drivers/gl2.c)!"
+          gl_txt = open(gl_drv_path, "r", encoding="utf-8", errors="replace").read()
 
-          gl2_ext_decls = (
-              "#include <stdbool.h>\n#include <stdint.h>\n"
-              "extern void vr5_bridge_set_menu_active(bool active);\n"
-              "extern void vr5_bridge_set_core_tex(unsigned tex_id);\n"
-              "extern bool vr5_bridge_can_direct_sw(void);\n"
-              "extern const uint16_t *vr5_bridge_get_fb0_page0(void);\n"
-              "extern bool vr5_bridge_present_sw_frame(const void *frame, unsigned width, unsigned height, unsigned pitch, unsigned bpp_bytes);\n"
+          pp_gl = subprocess.check_output(
+              a9_cc_base + ["-E", "-P", "-include", os.path.join(ra_root, "config.h"), gl_drv_path]
+          ).decode("utf-8", "replace")
+
+          def extract_td_body(pp, td_name):
+              m_end = re.search(r"\}\s*" + re.escape(td_name) + r"\s*;", pp)
+              if m_end:
+                  rb = m_end.start()
+                  depth, pos = 1, rb - 1
+                  while pos >= 0 and depth > 0:
+                      if pp[pos] == "}":
+                          depth += 1
+                      elif pp[pos] == "{":
+                          depth -= 1
+                      pos -= 1
+                  if depth == 0:
+                      return pp[pos + 2:rb]
+              m_td = re.search(r"\btypedef\s+struct\s+([A-Za-z_]\w*)\s+" + re.escape(td_name) + r"\s*;", pp)
+              if m_td:
+                  m_st = re.search(rf"\bstruct\s+{re.escape(m_td.group(1))}\s*\{{", pp)
+                  if m_st:
+                      b0 = m_st.end()
+                      depth, pos = 1, b0
+                      while pos < len(pp) and depth > 0:
+                          if pp[pos] == "{":
+                              depth += 1
+                          elif pp[pos] == "}":
+                              depth -= 1
+                          pos += 1
+                      if depth == 0:
+                          return pp[b0:pos - 1]
+              return ""
+
+          # 1) Reduce software texture ring gl->textures from 4 / GL_TEX_MAX -> 1 (leave 0 assignments intact)
+          gl_txt, n_tex1 = re.subn(
+              r"(\bgl->textures\s*=\s*)(?!0\s*;)(?!0u\s*;)([^;=]+)(;)",
+              r"\g<1>1\3",
+              gl_txt
           )
+          if n_tex1 == 0:
+              gl_txt, n_tex1 = re.subn(
+                  r"(glGenTextures\s*\(\s*gl->textures\s*,\s*gl->tex\s*\)\s*;)",
+                  r"gl->textures = 1; \1",
+                  gl_txt, count=1
+              )
+          assert n_tex1 >= 1, f"Could not patch gl->textures = 1 in {gl_drv_path}!"
 
-          # 1) Reduce gl->textures = 4 -> 1
-          gl2_txt, n_tex1 = re.subn(r"(\bgl->textures\s*=\s*)4(\s*;)", r"\g<1>1\2", gl2_txt, count=1)
-          assert n_tex1 == 1, "Could not find gl->textures = 4; in gfx/drivers/gl2.c!"
-
-          # Register gl->tex[0] right after glGenTextures(gl->textures, gl->tex);
-          gl2_txt, n_ctex = re.subn(
+          # Also register gl->tex[0] right after glGenTextures(gl->textures, gl->tex); if present
+          gl_txt, _ = re.subn(
               r"(glGenTextures\s*\(\s*gl->textures\s*,\s*gl->tex\s*\)\s*;)",
               r"\1 vr5_bridge_set_core_tex((unsigned)gl->tex[0]);",
-              gl2_txt, count=1
+              gl_txt, count=1
           )
-          assert n_ctex == 1, "Could not find glGenTextures(gl->textures, gl->tex); in gfx/drivers/gl2.c!"
 
-          # 2) Introspect gl2_frame signature & available fields on gl2_t / video_frame_info_t
-          m_gl2f = re.search(
-              r"(static\s+bool\s+gl2_frame\s*\(([^)]*)\)\s*\{)",
-              gl2_txt, re.S
-          )
-          assert m_gl2f, "static bool gl2_frame(...) not found in gfx/drivers/gl2.c!"
-          gl2f_open = m_gl2f.end() - 1
-          gl2f_params = [a.strip() for a in m_gl2f.group(2).split(",") if a.strip()]
-          assert len(gl2f_params) >= 8, f"Unexpected gl2_frame parameter count: {gl2f_params}"
-          p_names = [re.search(r"([A-Za-z_]\w*)\s*$", p).group(1) for p in gl2f_params]
-          d_p, fr_p, fw_p, fh_p, fc_p, pi_p, msg_p, vi_p = p_names[:8]
+          # 2) Introspect gl_frame / gl2_frame & preprocessed gl_t / gl2_t + video_frame_info_t fields
+          m_glf = re.search(r"(static\s+bool\s+(gl2?_frame)\s*\(([^)]*)\)\s*\{)", gl_txt, re.S)
+          assert m_glf, f"static bool gl_frame/gl2_frame(...) not found in {gl_drv_path}!"
+          glf_open = m_glf.end() - 1
+          glf_close = span_c_brace(gl_txt, glf_open)
+          glf_body = gl_txt[glf_open + 1:glf_close]
 
-          has_vi_menu_alive   = ("->menu_is_alive" in gl2_txt)
-          has_gl_menu_tex_en  = ("->menu_texture_enable" in gl2_txt)
-          has_gl_hw_use       = ("->hw_render_use" in gl2_txt)
-          has_gl_rot          = ("->rotation" in gl2_txt)
-          has_gl_resize       = ("->should_resize" in gl2_txt)
-          has_gl_readback     = ("->readback_enable" in gl2_txt)
-          has_get_cur_shader  = ("->get_current_shader" in gl2_txt)
+          gl_td = "gl2_t" if re.search(r"\bgl2_t\b", glf_body) else "gl_t"
+          gl_st_body = extract_td_body(pp_gl, gl_td)
+          vi_st_body = extract_td_body(pp_gl, "video_frame_info_t")
+          assert gl_st_body, f"Could not extract {gl_td} body from preprocessed {gl_drv_path}!"
+
+          def has_fld(st_b, fld):
+              return bool(re.search(r"\b" + re.escape(fld) + r"\b", st_b))
+
+          glf_params = [a.strip() for a in m_glf.group(3).split(",") if a.strip()]
+          p_names = [re.search(r"([A-Za-z_]\w*)\s*$", p).group(1) for p in glf_params]
+          if len(glf_params) >= 8:
+              d_p, fr_p, fw_p, fh_p, _, pi_p, msg_p, vi_p = p_names[:8]
+              fw_expr, fh_expr = fw_p, fh_p
+          elif len(glf_params) == 7 and "uint64_t" in glf_params[3]:
+              d_p, fr_p, dims_p, _, pi_p, msg_p, vi_p = p_names[:7]
+              fw_expr, fh_expr = f"({dims_p} & 0xffffu)", f"({dims_p} >> 16)"
+          else:
+              assert len(glf_params) == 7, f"Unexpected {m_glf.group(2)} params: {glf_params}"
+              d_p, fr_p, fw_p, fh_p, pi_p, msg_p, vi_p = p_names[:7]
+              fw_expr, fh_expr = fw_p, fh_p
 
           menu_conds = []
-          if has_vi_menu_alive:
+          if has_fld(vi_st_body, "menu_is_alive"):
               menu_conds.append(f"({vi_p} && {vi_p}->menu_is_alive)")
-          if has_gl_menu_tex_en:
+          if has_fld(gl_st_body, "menu_texture_enable"):
               menu_conds.append("_vr5_gl->menu_texture_enable")
           menu_expr = ("(" + " || ".join(menu_conds) + ")") if menu_conds else "false"
 
-          guard_conds = ["!_vr5_menu_on", f"(!{msg_p} || !{msg_p}[0])", f"({fr_p} != RETRO_HW_FRAME_BUFFER_VALID)"]
-          if has_gl_hw_use:
+          guard_conds = [
+              "!_vr5_menu_on",
+              f"(!{msg_p} || !{msg_p}[0])",
+              f"((const void*){fr_p} != (const void*)RETRO_HW_FRAME_BUFFER_VALID)"
+          ]
+          if has_fld(gl_st_body, "hw_render_use"):
               guard_conds.append("!_vr5_gl->hw_render_use")
-          if has_gl_rot:
+          if has_fld(gl_st_body, "hw_render_fbo_init"):
+              guard_conds.append("!_vr5_gl->hw_render_fbo_init")
+          if has_fld(gl_st_body, "rotation"):
               guard_conds.append("(_vr5_gl->rotation == 0)")
-          if has_gl_resize:
+          if has_fld(gl_st_body, "should_resize"):
               guard_conds.append("!_vr5_gl->should_resize")
-          if has_gl_readback:
+          if has_fld(gl_st_body, "readback_enable"):
               guard_conds.append("!_vr5_gl->readback_enable")
-          if has_get_cur_shader:
-              guard_conds.append(
-                  "!(_vr5_gl->shader && _vr5_gl->shader_data && _vr5_gl->shader->get_current_shader && "
-                  "_vr5_gl->shader->get_current_shader(_vr5_gl->shader_data) && "
-                  "_vr5_gl->shader->get_current_shader(_vr5_gl->shader_data)->passes > 0)"
-              )
+          if has_fld(gl_st_body, "shader") and has_fld(gl_st_body, "shader_data"):
+              sh_td_b = extract_td_body(pp_gl, "shader_backend_t")
+              if has_fld(sh_td_b, "get_current_shader"):
+                  if re.search(r"\bstruct\s+video_shader\s*\{[^}]*\bpasses\b", pp_gl, re.S):
+                      guard_conds.append(
+                          "!(_vr5_gl->shader && _vr5_gl->shader_data && _vr5_gl->shader->get_current_shader && "
+                          "_vr5_gl->shader->get_current_shader(_vr5_gl->shader_data) && "
+                          "_vr5_gl->shader->get_current_shader(_vr5_gl->shader_data)->passes > 0)"
+                      )
+                  else:
+                      guard_conds.append(
+                          "!(_vr5_gl->shader && _vr5_gl->shader_data && _vr5_gl->shader->get_current_shader && "
+                          "_vr5_gl->shader->get_current_shader(_vr5_gl->shader_data) != NULL)"
+                      )
           guard_expr = " && ".join(guard_conds)
+          bpp_expr = "(unsigned)_vr5_gl->base_size" if has_fld(gl_st_body, "base_size") else "2u"
 
-          gl2_fast_hook = f"""
+          if has_fld(gl_st_body, "tex") and has_fld(gl_st_body, "textures"):
+              ctex_stmt = "if (_vr5_gl->textures > 0) vr5_bridge_set_core_tex((unsigned)_vr5_gl->tex[0]);"
+          elif has_fld(gl_st_body, "tex"):
+              ctex_stmt = "vr5_bridge_set_core_tex((unsigned)_vr5_gl->tex[0]);"
+          else:
+              ctex_stmt = ""
+
+          if has_fld(gl_st_body, "tex") and has_fld(gl_st_body, "tex_w") and has_fld(gl_st_body, "tex_h"):
+              tidx_expr = "_vr5_gl->tex_index" if has_fld(gl_st_body, "tex_index") else "0"
+              osd_seed_stmt = (
+                  f"if (!{fr_p} && !_vr5_menu_on && ({msg_p} && {msg_p}[0]) && ({bpp_expr} == 2u)) "
+                  f"vr5_bridge_seed_core_tex_from_fb0((unsigned)_vr5_gl->tex[{tidx_expr}], (unsigned)_vr5_gl->tex_w, (unsigned)_vr5_gl->tex_h);"
+              )
+          else:
+              osd_seed_stmt = ""
+
+          gl_ext_decls = (
+              "#include <stdbool.h>\n#include <stdint.h>\n"
+              "#ifndef RETRO_HW_FRAME_BUFFER_VALID\n"
+              "#define RETRO_HW_FRAME_BUFFER_VALID ((void*)-1)\n"
+              "#endif\n"
+              "extern void vr5_bridge_set_menu_active(bool active);\n"
+              "extern void vr5_bridge_set_core_tex(unsigned tex_id);\n"
+              "extern bool vr5_bridge_can_direct_sw(void);\n"
+              "extern void vr5_bridge_seed_core_tex_from_fb0(unsigned tex_id, unsigned tex_w, unsigned tex_h);\n"
+              "extern bool vr5_bridge_present_sw_frame(const void *frame, unsigned width, unsigned height, unsigned pitch, unsigned bpp_bytes);\n"
+          )
+
+          gl_fast_hook = f"""
              {{
-                gl2_t *_vr5_gl = (gl2_t*){d_p};
+                {gl_td} *_vr5_gl = ({gl_td}*){d_p};
                 if (_vr5_gl)
                 {{
                    const bool _vr5_menu_on = {menu_expr};
+                   {ctex_stmt}
                    vr5_bridge_set_menu_active(_vr5_menu_on);
                    if ({guard_expr} && vr5_bridge_can_direct_sw())
                    {{
-                      if (vr5_bridge_present_sw_frame({fr_p}, {fw_p}, {fh_p}, {pi_p}, (unsigned)_vr5_gl->base_size))
+                      if (vr5_bridge_present_sw_frame({fr_p}, {fw_expr}, {fh_expr}, {pi_p}, {bpp_expr}))
                          return true;
                    }}
-                   /* If an OSD toast message appears on a NULL duped frame after direct /dev/fb0 blits, seed frame from page 0 */
-                   if (!{fr_p} && !_vr5_menu_on && ({msg_p} && {msg_p}[0]) && _vr5_gl->base_size == 2)
-                   {{
-                      const uint16_t *_fb0_p0 = vr5_bridge_get_fb0_page0();
-                      if (_fb0_p0)
-                      {{
-                         {fr_p} = (const void*)_fb0_p0;
-                         {fw_p} = 320;
-                         {fh_p} = 240;
-                         {pi_p} = 640;
-                      }}
-                   }}
+                   {osd_seed_stmt}
                 }}
              }}"""
 
-          # Prepend extern declarations right after last top-level #include (before any function in gl2.c)
-          gl2_txt = gl2_ext_decls + gl2_txt[:gl2f_open + 1] + gl2_fast_hook + gl2_txt[gl2f_open + 1:]
-          open(gl2_path, "w", encoding="utf-8").write(gl2_txt)
-          subprocess.run(a9_cc_base + ["-O3"] + strict_c_errs + ["-c", gl2_path, "-o", "/tmp/gl2_preflight.o"], check=True)
-          os.unlink("/tmp/gl2_preflight.o")
-          print("[RetroArch] Upgraded & pre-flight compiled gfx/drivers/gl2.c (1-texture 1.5MB VMEM diet + Direct VFP /dev/fb0 fast-path + black Quick Menu)")
+          gl_txt = gl_ext_decls + gl_txt[:glf_open + 1] + gl_fast_hook + gl_txt[glf_open + 1:]
+          open(gl_drv_path, "w", encoding="utf-8").write(gl_txt)
+          subprocess.run(a9_cc_base + ["-O3"] + strict_c_errs + ["-c", gl_drv_path, "-o", "/tmp/gl_drv_preflight.o"], check=True)
+          os.unlink("/tmp/gl_drv_preflight.o")
+          print(f"[RetroArch] Upgraded & pre-flight compiled {gl_drv_path} ({gl_td}, n_tex1={n_tex1}, 1-texture 1.5MB VMEM diet + Direct VFP /dev/fb0 fast-path + black Quick Menu)")
 
           # 6h. Upgrade audio/drivers/alsa.c to prefer native S16_LE over software-emulated float32 on Cortex-A9 (no NEON)
           alsa_path = os.path.join(ra_root, "audio/drivers/alsa.c")
           if os.path.exists(alsa_path):
               alsa_txt = open(alsa_path, "r", encoding="utf-8", errors="replace").read()
               alsa_new, n_alsa = re.subn(
-                  r"snd_pcm_hw_params_test_format\s*\(\s*([^,]+),\s*([^,]+),\s*SND_PCM_FORMAT_FLOAT\s*\)\s*==\s*0",
-                  r'(getenv("VR5_ALSA_FLOAT") != NULL && snd_pcm_hw_params_test_format(\1, \2, SND_PCM_FORMAT_FLOAT) == 0)',
+                  r"snd_pcm_hw_params_test_format\s*\(\s*([^,]+),\s*([^,]+),\s*SND_PCM_FORMAT_FLOAT\s*\)",
+                  r'(getenv("VR5_ALSA_FLOAT") ? snd_pcm_hw_params_test_format(\1, \2, SND_PCM_FORMAT_FLOAT) : -1)',
                   alsa_txt, count=1
               )
               if n_alsa == 1:
