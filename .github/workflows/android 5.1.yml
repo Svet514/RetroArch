@@ -1,0 +1,1820 @@
+name: Build Bluey LeapsterGS Native 2.5D Libretro Core (Cortex-A9 VFPv3-D16 Non-NEON GLIBC 2.17)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+concurrency:
+  group: bluey-leapstergs-native-core-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+ build_leapstergs_core:
+  runs-on: ubuntu-24.04
+  steps:
+  - name: Build & Audit bluey_libretro.so inside Ubuntu 18.04 ARMv7 SoftFP Container
+    run: |
+     set -e -o pipefail
+     rm -rf bluey_src bluey_libretro.so bluey_libretro.info bluey_build_audit.txt build_bluey.log
+     mkdir -p bluey_src
+
+     curl -fsSL https://raw.githubusercontent.com/nothings/stb/f75e8d1cad7d90d72ef7a4661f1b994ef78b4e31/stb_image.h -o bluey_src/stb_image.h
+
+     cat << 'CPP_EOF' > bluey_src/bluey_libretro.cpp
+     // bluey_libretro.cpp
+     // Native C++17 Libretro Core for "Bluey: Let's Play!" on LeapsterGS (LF2000 Cortex-A9 VFPv3-D16, non-NEON)
+     // Supports 34 Dollhouse Rooms, 42 Spawnable Characters, Interactive Props/Toggles/Anchors,
+     // 15 Coloring Packs (Brush + Scanline Flood-Fill Bucket), and 22050 Hz Polyphonic WAV Audio.
+
+     #include <cstdint>
+     #include <cstdio>
+     #include <cstdlib>
+     #include <cstring>
+     #include <cmath>
+     #include <cctype>
+     #include <vector>
+     #include <string>
+     #include <fstream>
+     #include <sstream>
+     #include <algorithm>
+     #include <dlfcn.h>
+
+     #define STB_IMAGE_IMPLEMENTATION
+     #define STBI_NO_SIMD
+     #define STBI_ONLY_PNG
+     #define STBI_ONLY_JPEG
+     #include "stb_image.h"
+
+     #define RETRO_API extern "C" __attribute__((visibility("default")))
+
+     // Libretro ABI constants
+     #define RETRO_DEVICE_JOYPAD 1
+     #define RETRO_DEVICE_POINTER 6
+
+     #define RETRO_DEVICE_ID_JOYPAD_B      0
+     #define RETRO_DEVICE_ID_JOYPAD_Y      1
+     #define RETRO_DEVICE_ID_JOYPAD_SELECT 2
+     #define RETRO_DEVICE_ID_JOYPAD_START  3
+     #define RETRO_DEVICE_ID_JOYPAD_UP     4
+     #define RETRO_DEVICE_ID_JOYPAD_DOWN   5
+     #define RETRO_DEVICE_ID_JOYPAD_LEFT   6
+     #define RETRO_DEVICE_ID_JOYPAD_RIGHT  7
+     #define RETRO_DEVICE_ID_JOYPAD_A      8
+     #define RETRO_DEVICE_ID_JOYPAD_X      9
+     #define RETRO_DEVICE_ID_JOYPAD_L     10
+     #define RETRO_DEVICE_ID_JOYPAD_R     11
+
+     #define RETRO_DEVICE_ID_POINTER_X       0
+     #define RETRO_DEVICE_ID_POINTER_Y       1
+     #define RETRO_DEVICE_ID_POINTER_PRESSED 2
+
+     #define RETRO_ENVIRONMENT_SET_PIXEL_FORMAT 10
+     #define RETRO_PIXEL_FORMAT_XRGB8888 1
+     #define RETRO_PIXEL_FORMAT_RGB565   2
+
+     struct retro_game_info {
+         const char* path;
+         const void* data;
+         size_t size;
+         const char* meta;
+     };
+
+     struct retro_system_info {
+         const char* library_name;
+         const char* library_version;
+         const char* valid_extensions;
+         bool need_fullpath;
+         bool block_extract;
+     };
+
+     struct retro_game_geometry {
+         unsigned base_width;
+         unsigned base_height;
+         unsigned max_width;
+         unsigned max_height;
+         float aspect_ratio;
+     };
+
+     struct retro_system_timing {
+         double fps;
+         double sample_rate;
+     };
+
+     struct retro_system_av_info {
+         retro_game_geometry geometry;
+         retro_system_timing timing;
+     };
+
+     typedef bool (*retro_environment_t)(unsigned cmd, void* data);
+     typedef void (*retro_video_refresh_t)(const void* data, unsigned width, unsigned height, size_t pitch);
+     typedef void (*retro_audio_sample_t)(int16_t left, int16_t right);
+     typedef size_t (*retro_audio_sample_batch_t)(const int16_t* data, size_t frames);
+     typedef void (*retro_input_poll_t)(void);
+     typedef int16_t (*retro_input_state_t)(unsigned port, unsigned device, unsigned index, unsigned id);
+
+     static constexpr int SCREEN_W = 320;
+     static constexpr int SCREEN_H = 240;
+     static constexpr int AUDIO_HZ = 22050;
+     static constexpr int SAMPLES_PER_FRAME = AUDIO_HZ / 60; // 367.5 -> 367
+     static constexpr int MAX_VOICES = 6;
+
+     static retro_environment_t environ_cb = nullptr;
+     static retro_video_refresh_t video_cb = nullptr;
+     static retro_audio_sample_batch_t audio_batch_cb = nullptr;
+     static retro_input_poll_t input_poll_cb = nullptr;
+     static retro_input_state_t input_state_cb = nullptr;
+
+     // RetroLeap calibrated touchscreen hook (returns non-zero if ready, x in 0..319, y in 0..239, down 0/1)
+     using fn_host_get_touch_t = int (*)(int*, int*, int*);
+     static fn_host_get_touch_t host_touch_fn = nullptr;
+
+     enum class SceneMode {
+         Menu,
+         Hub,
+         Room,
+         Coloring
+     };
+
+     struct TextureRGBA {
+         std::string rel_path;
+         int w = 0;
+         int h = 0;
+         std::vector<uint32_t> px; // 0xAARRGGBB
+     };
+
+     struct PcmClip {
+         std::string rel_path;
+         int channels = 1;
+         std::vector<int16_t> samples; // resampled to 22050 Hz mono or stereo
+     };
+
+     struct ActiveVoice {
+         int clip_idx = -1;
+         size_t frame_pos = 0;
+         int volume_q8 = 220; // 0..256
+         bool active = false;
+     };
+
+     struct BgmStreamer {
+         FILE* fp = nullptr;
+         uint32_t data_offset = 0;
+         uint32_t data_bytes = 0;
+         uint32_t bytes_read = 0;
+         uint16_t channels = 2;
+         uint32_t sample_rate = AUDIO_HZ;
+         uint32_t step_q16 = 65536;
+         uint32_t frac_q16 = 0;
+         int16_t last_l = 0, last_r = 0;
+
+         void close_file() {
+             if (fp) { std::fclose(fp); fp = nullptr; }
+             data_offset = data_bytes = bytes_read = 0;
+         }
+
+         bool open_wav(const std::string& full_path) {
+             close_file();
+             fp = std::fopen(full_path.c_str(), "rb");
+             if (!fp) return false;
+             uint8_t hdr[12];
+             if (std::fread(hdr, 1, 12, fp) != 12 || std::memcmp(hdr, "RIFF", 4) != 0 || std::memcmp(hdr + 8, "WAVE", 4) != 0) {
+                 close_file();
+                 return false;
+             }
+             uint16_t fmt_tag = 0, bits = 0;
+             while (!std::feof(fp)) {
+                 uint8_t chdr[8];
+                 if (std::fread(chdr, 1, 8, fp) != 8) break;
+                 uint32_t csz = (uint32_t)chdr[4] | ((uint32_t)chdr[5] << 8) | ((uint32_t)chdr[6] << 16) | ((uint32_t)chdr[7] << 24);
+                 long cpos = std::ftell(fp);
+                 if (std::memcmp(chdr, "fmt ", 4) == 0 && csz >= 16) {
+                     uint8_t fbuf[16];
+                     if (std::fread(fbuf, 1, 16, fp) == 16) {
+                         fmt_tag = (uint16_t)fbuf[0] | ((uint16_t)fbuf[1] << 8);
+                         channels = (uint16_t)fbuf[2] | ((uint16_t)fbuf[3] << 8);
+                         sample_rate = (uint32_t)fbuf[4] | ((uint32_t)fbuf[5] << 8) | ((uint32_t)fbuf[6] << 16) | ((uint32_t)fbuf[7] << 24);
+                         bits = (uint16_t)fbuf[14] | ((uint16_t)fbuf[15] << 8);
+                     }
+                 } else if (std::memcmp(chdr, "data", 4) == 0) {
+                     data_offset = (uint32_t)cpos;
+                     data_bytes = csz;
+                     break;
+                 }
+                 std::fseek(fp, cpos + (long)((csz + 1u) & ~1u), SEEK_SET);
+             }
+             if (fmt_tag != 1 || bits != 16 || channels < 1 || channels > 2 || data_bytes == 0 || sample_rate == 0) {
+                 close_file();
+                 return false;
+             }
+             std::fseek(fp, (long)data_offset, SEEK_SET);
+             bytes_read = 0;
+             step_q16 = (uint32_t)(((uint64_t)sample_rate << 16) / (uint32_t)AUDIO_HZ);
+             if (step_q16 == 0) step_q16 = 65536;
+             frac_q16 = 65536; // trigger immediate first sample read
+             return true;
+         }
+
+         bool read_one_raw_frame(int16_t& out_l, int16_t& out_r) {
+             if (!fp || data_bytes == 0) return false;
+             const uint32_t frame_sz = (uint32_t)channels * 2u;
+             if (bytes_read + frame_sz > data_bytes) {
+                 std::fseek(fp, (long)data_offset, SEEK_SET);
+                 bytes_read = 0;
+             }
+             int16_t s[2] = {0, 0};
+             if (std::fread(s, 2, channels, fp) != channels) {
+                 std::fseek(fp, (long)data_offset, SEEK_SET);
+                 bytes_read = 0;
+                 if (std::fread(s, 2, channels, fp) != channels) return false;
+             }
+             bytes_read += frame_sz;
+             out_l = s[0];
+             out_r = (channels > 1) ? s[1] : s[0];
+             return true;
+         }
+
+         void mix_into(int16_t* dst_stereo, int frames, int vol_q8 = 150) {
+             if (!fp) return;
+             for (int i = 0; i < frames; ++i) {
+                 while (frac_q16 >= 65536u) {
+                     frac_q16 -= 65536u;
+                     if (!read_one_raw_frame(last_l, last_r)) return;
+                 }
+                 frac_q16 += step_q16;
+                 int32_t L = (int32_t)dst_stereo[i * 2 + 0] + (((int32_t)last_l * vol_q8) >> 8);
+                 int32_t R = (int32_t)dst_stereo[i * 2 + 1] + (((int32_t)last_r * vol_q8) >> 8);
+                 dst_stereo[i * 2 + 0] = (int16_t)std::max(-32768, std::min(32767, L));
+                 dst_stereo[i * 2 + 1] = (int16_t)std::max(-32768, std::min(32767, R));
+             }
+         }
+     };
+
+     struct AnchorSpot {
+         float x = 0.0f;
+         float y = 0.0f;
+         float radius = 26.0f;
+         std::string tag;
+     };
+
+     struct SpriteEntity {
+         std::string id;
+         std::string label;
+         int tex_idx = -1;
+         int alt_tex_idx = -1;
+         bool alt_state = false;
+         float x = 160.0f;
+         float y = 120.0f;
+         float vy = 0.0f;
+         float scale = 1.0f;
+         int z_layer = 10; // 0=bg, 5=back_prop, 10=prop, 15=char, 20=fg, 30=ui
+         bool world_space = true;
+         bool draggable = false;
+         bool tappable = false;
+         bool has_gravity = false;
+         float floor_y = 212.0f;
+         bool depth_scale = false;
+         bool flip_x = false;
+         int sfx_idx = -1;
+         bool is_food = false;
+         int spawn_tex_idx = -1;
+         bool spawn_is_food = false;
+         int spawn_seq = 0;
+         std::string target_scene;
+         float bounce_t = 0.0f;
+     };
+
+     struct RosterCharDef {
+         std::string id;
+         std::string name;
+         std::string png_rel;
+         std::string vo_rel;
+         float default_scale = 1.0f;
+     };
+
+     static bool g_use_xrgb8888 = true;
+     static uint32_t g_fb32[SCREEN_W * SCREEN_H];
+     static uint16_t g_fb16[SCREEN_W * SCREEN_H];
+     static int16_t g_aud_buf[SAMPLES_PER_FRAME * 2];
+
+     static std::string g_root_dir;
+     static std::string g_cur_scene_rel;
+     static std::string g_pending_scene;
+     static SceneMode g_mode = SceneMode::Menu;
+
+     static std::vector<TextureRGBA> g_textures;
+     static std::vector<PcmClip> g_clips;
+     static ActiveVoice g_voices[MAX_VOICES];
+     static BgmStreamer g_bgm;
+     static std::string g_cur_bgm_rel;
+
+     static std::vector<SpriteEntity> g_sprites;
+     static std::vector<AnchorSpot> g_anchors;
+     static std::vector<RosterCharDef> g_roster;
+
+     static float g_room_w = 640.0f;
+     static float g_cam_x = 0.0f;
+     static uint32_t g_sky_col = 0xFF88CCF9u;
+     static uint32_t g_floor_col = 0xFF7EC57Du;
+     static int g_horizon_y = 175;
+
+     static int g_sfx_tap = -1;
+     static int g_sfx_paint = -1;
+     static int g_home_tex = -1;
+
+     // Input & interaction state
+     static int g_drag_idx = -1;
+     static float g_drag_ox = 0.0f, g_drag_oy = 0.0f;
+     static int g_press_start_x = 0, g_press_start_y = 0;
+     static bool g_pan_active = false;
+     static int g_pan_last_x = 0;
+     static bool g_prev_touch = false;
+     static uint16_t g_prev_joy = 0;
+
+     // Pull-down character spawner tray inside rooms
+     static bool g_tray_open = false;
+     static int g_tray_scroll = 0;
+
+     // Hub pagination state (when hub has >6 cards)
+     static int g_hub_page = 0;
+     static std::vector<SpriteEntity> g_hub_cards;
+
+     // Freestyle Coloring Studio state
+     static uint32_t g_paint_canvas[SCREEN_W * SCREEN_H];
+     static int g_lineart_tex = -1;
+     static std::string g_prev_page_scene;
+     static std::string g_next_page_scene;
+     static int g_color_idx = 0;
+     static int g_brush_r = 5;
+     static bool g_bucket_tool = false;
+     static int g_last_paint_x = -1, g_last_paint_y = -1;
+     static int g_paint_sfx_cd = 0;
+
+     static constexpr uint32_t kBlueyPalette[12] = {
+         0xFF59B6F0u, // Bluey Blue
+         0xFFF29C4Bu, // Bingo Orange
+         0xFF3E5C9Au, // Bandit Navy
+         0xFFE56B55u, // Red/Coral
+         0xFFF7D44Cu, // Sunny Yellow
+         0xFF6CC267u, // Grass Green
+         0xFFA779D9u, // Muffin Purple
+         0xFFF48FB1u, // Coco Pink
+         0xFF8D6E63u, // Warm Brown
+         0xFF4DD0E1u, // Aqua
+         0xFF37474Fu, // Charcoal
+         0xFFFFFFFFu  // White / Eraser
+     };
+
+     // Tiny built-in 5x7 uppercase bitmap font for clean room/character labels without TTF bloat
+     static const uint8_t kFont5x7[38][7] = {
+         {0x00,0x00,0x00,0x00,0x00,0x00,0x00}, // ' '
+         {0x0E,0x11,0x11,0x1F,0x11,0x11,0x11}, // A
+         {0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E}, // B
+         {0x0E,0x11,0x10,0x10,0x10,0x11,0x0E}, // C
+         {0x1E,0x11,0x11,0x11,0x11,0x11,0x1E}, // D
+         {0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F}, // E
+         {0x1F,0x10,0x10,0x1E,0x10,0x10,0x10}, // F
+         {0x0E,0x11,0x10,0x17,0x11,0x11,0x0F}, // G
+         {0x11,0x11,0x11,0x1F,0x11,0x11,0x11}, // H
+         {0x0E,0x04,0x04,0x04,0x04,0x04,0x0E}, // I
+         {0x07,0x02,0x02,0x02,0x12,0x12,0x0C}, // J
+         {0x11,0x12,0x14,0x18,0x14,0x12,0x11}, // K
+         {0x10,0x10,0x10,0x10,0x10,0x10,0x1F}, // L
+         {0x11,0x1B,0x15,0x15,0x11,0x11,0x11}, // M
+         {0x11,0x19,0x15,0x13,0x11,0x11,0x11}, // N
+         {0x0E,0x11,0x11,0x11,0x11,0x11,0x0E}, // O
+         {0x1E,0x11,0x11,0x1E,0x10,0x10,0x10}, // P
+         {0x0E,0x11,0x11,0x11,0x15,0x12,0x0D}, // Q
+         {0x1E,0x11,0x11,0x1E,0x14,0x12,0x11}, // R
+         {0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E}, // S
+         {0x1F,0x04,0x04,0x04,0x04,0x04,0x04}, // T
+         {0x11,0x11,0x11,0x11,0x11,0x11,0x0E}, // U
+         {0x11,0x11,0x11,0x11,0x11,0x0A,0x04}, // V
+         {0x11,0x11,0x11,0x15,0x15,0x1B,0x11}, // W
+         {0x11,0x11,0x0A,0x04,0x0A,0x11,0x11}, // X
+         {0x11,0x11,0x0A,0x04,0x04,0x04,0x04}, // Y
+         {0x1F,0x01,0x02,0x04,0x08,0x10,0x1F}, // Z
+         {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E}, // 0
+         {0x04,0x0C,0x04,0x04,0x04,0x04,0x0E}, // 1
+         {0x0E,0x11,0x01,0x06,0x08,0x10,0x1F}, // 2
+         {0x1F,0x02,0x04,0x06,0x01,0x11,0x0E}, // 3
+         {0x02,0x06,0x0A,0x12,0x1F,0x02,0x02}, // 4
+         {0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E}, // 5
+         {0x06,0x08,0x10,0x1E,0x11,0x11,0x0E}, // 6
+         {0x1F,0x01,0x02,0x04,0x08,0x08,0x08}, // 7
+         {0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E}, // 8
+         {0x0E,0x11,0x11,0x0F,0x01,0x02,0x0C}, // 9
+         {0x00,0x00,0x00,0x0E,0x00,0x00,0x00}  // '-'
+     };
+
+     static int glyph_index(char c) {
+         if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+         if (c >= 'A' && c <= 'Z') return 1 + (c - 'A');
+         if (c >= '0' && c <= '9') return 27 + (c - '0');
+         if (c == '-' || c == '_') return 37;
+         return 0;
+     }
+
+     static void fill_rect(int x0, int y0, int w, int h, uint32_t col) {
+         int xs = std::max(0, x0), xe = std::min(SCREEN_W, x0 + w);
+         int ys = std::max(0, y0), ye = std::min(SCREEN_H, y0 + h);
+         if (xs >= xe || ys >= ye) return;
+         uint32_t a = col >> 24;
+         for (int y = ys; y < ye; ++y) {
+             uint32_t* row = &g_fb32[y * SCREEN_W];
+             if (a >= 250) {
+                 std::fill(row + xs, row + xe, col | 0xFF000000u);
+             } else if (a > 0) {
+                 uint32_t ia = 255u - a;
+                 for (int x = xs; x < xe; ++x) {
+                     uint32_t dp = row[x];
+                     uint32_t r = ((((col >> 16) & 0xFFu) * a) + (((dp >> 16) & 0xFFu) * ia)) >> 8;
+                     uint32_t g = ((((col >> 8)  & 0xFFu) * a) + (((dp >> 8)  & 0xFFu) * ia)) >> 8;
+                     uint32_t b = ((( col        & 0xFFu) * a) + (( dp        & 0xFFu) * ia)) >> 8;
+                     row[x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+                 }
+             }
+         }
+     }
+
+     static void draw_text(int x, int y, const std::string& s, uint32_t col, bool shadow = true) {
+         int cx = x;
+         for (char ch : s) {
+             if (cx + 5 >= SCREEN_W) break;
+             int gi = glyph_index(ch);
+             if (gi > 0 && cx >= 0) {
+                 for (int ry = 0; ry < 7; ++ry) {
+                     int py = y + ry;
+                     if (py < 0 || py >= SCREEN_H) continue;
+                     uint8_t bits = kFont5x7[gi][ry];
+                     for (int rx = 0; rx < 5; ++rx) {
+                         if (bits & (1u << (4 - rx))) {
+                             int px = cx + rx;
+                             if (px >= 0 && px < SCREEN_W) {
+                                 if (shadow && py + 1 < SCREEN_H && px + 1 < SCREEN_W)
+                                     g_fb32[(py + 1) * SCREEN_W + (px + 1)] = 0xFF15202Bu;
+                                 g_fb32[py * SCREEN_W + px] = col;
+                             }
+                         }
+                     }
+                 }
+             }
+             cx += 6;
+         }
+     }
+
+     static void draw_text_centered(int cx, int y, const std::string& s, uint32_t col) {
+         int w = (int)s.size() * 6;
+         draw_text(cx - w / 2, y, s, col, true);
+     }
+
+     static bool file_exists(const std::string& p) {
+         FILE* f = std::fopen(p.c_str(), "rb");
+         if (f) { std::fclose(f); return true; }
+         return false;
+     }
+
+     static int get_or_load_texture(const std::string& rel) {
+         if (rel.empty() || rel == "-") return -1;
+         for (size_t i = 0; i < g_textures.size(); ++i) {
+             if (g_textures[i].rel_path == rel) return (int)i;
+         }
+         TextureRGBA t;
+         t.rel_path = rel;
+         std::string full = g_root_dir + "/" + rel;
+         int w = 0, h = 0, comp = 0;
+         unsigned char* data = stbi_load(full.c_str(), &w, &h, &comp, 4);
+         if (data && w > 0 && h > 0) {
+             t.w = w;
+             t.h = h;
+             t.px.resize((size_t)w * (size_t)h);
+             for (int i = 0; i < w * h; ++i) {
+                 t.px[i] = ((uint32_t)data[i * 4 + 3] << 24) |
+                           ((uint32_t)data[i * 4 + 0] << 16) |
+                           ((uint32_t)data[i * 4 + 1] << 8)  |
+                            (uint32_t)data[i * 4 + 2];
+             }
+             stbi_image_free(data);
+         } else {
+             if (data) stbi_image_free(data);
+             t.w = 40;
+             t.h = 40;
+             t.px.assign(40 * 40, 0xFF59B6F0u);
+         }
+         g_textures.push_back(std::move(t));
+         return (int)g_textures.size() - 1;
+     }
+
+     static int get_or_load_wav(const std::string& rel) {
+         if (rel.empty() || rel == "-") return -1;
+         for (size_t i = 0; i < g_clips.size(); ++i) {
+             if (g_clips[i].rel_path == rel) return (int)i;
+         }
+         std::string full = g_root_dir + "/" + rel;
+         FILE* fp = std::fopen(full.c_str(), "rb");
+         if (!fp) return -1;
+
+         uint8_t hdr[12];
+         if (std::fread(hdr, 1, 12, fp) != 12 || std::memcmp(hdr, "RIFF", 4) != 0 || std::memcmp(hdr + 8, "WAVE", 4) != 0) {
+             std::fclose(fp);
+             return -1;
+         }
+         uint16_t fmt_tag = 0, ch = 0, bits = 0;
+         uint32_t hz = 0, dbytes = 0;
+         long doff = 0;
+         while (!std::feof(fp)) {
+             uint8_t chdr[8];
+             if (std::fread(chdr, 1, 8, fp) != 8) break;
+             uint32_t csz = (uint32_t)chdr[4] | ((uint32_t)chdr[5] << 8) | ((uint32_t)chdr[6] << 16) | ((uint32_t)chdr[7] << 24);
+             long cpos = std::ftell(fp);
+             if (std::memcmp(chdr, "fmt ", 4) == 0 && csz >= 16) {
+                 uint8_t fbuf[16];
+                 if (std::fread(fbuf, 1, 16, fp) == 16) {
+                     fmt_tag = (uint16_t)fbuf[0] | ((uint16_t)fbuf[1] << 8);
+                     ch = (uint16_t)fbuf[2] | ((uint16_t)fbuf[3] << 8);
+                     hz = (uint32_t)fbuf[4] | ((uint32_t)fbuf[5] << 8) | ((uint32_t)fbuf[6] << 16) | ((uint32_t)fbuf[7] << 24);
+                     bits = (uint16_t)fbuf[14] | ((uint16_t)fbuf[15] << 8);
+                 }
+             } else if (std::memcmp(chdr, "data", 4) == 0) {
+                 doff = cpos;
+                 dbytes = csz;
+                 break;
+             }
+             std::fseek(fp, cpos + (long)((csz + 1u) & ~1u), SEEK_SET);
+         }
+         if (fmt_tag != 1 || bits != 16 || ch < 1 || ch > 2 || dbytes == 0 || hz == 0) {
+             std::fclose(fp);
+             return -1;
+         }
+         // Cap individual SFX/VO memory to ~1.5 MB raw (~17 sec at 22kHz)
+         uint32_t max_bytes = 1536u * 1024u;
+         if (dbytes > max_bytes) dbytes = max_bytes & ~3u;
+
+         std::vector<int16_t> raw(dbytes / 2u);
+         std::fseek(fp, doff, SEEK_SET);
+         size_t got = std::fread(raw.data(), 2, raw.size(), fp);
+         std::fclose(fp);
+         if (got < ch) return -1;
+
+         size_t in_frames = got / ch;
+         size_t out_frames = (size_t)(((uint64_t)in_frames * AUDIO_HZ) / hz);
+         if (out_frames == 0) return -1;
+
+         PcmClip clip;
+         clip.rel_path = rel;
+         clip.channels = 1; // Downmix SFX/VO to mono for crisp fast mixing
+         clip.samples.resize(out_frames);
+         for (size_t i = 0; i < out_frames; ++i) {
+             size_t src_i = std::min(in_frames - 1, (size_t)(((uint64_t)i * hz) / AUDIO_HZ));
+             int32_t s = raw[src_i * ch];
+             if (ch == 2) s = (s + (int32_t)raw[src_i * 2 + 1]) >> 1;
+             clip.samples[i] = (int16_t)s;
+         }
+         g_clips.push_back(std::move(clip));
+         return (int)g_clips.size() - 1;
+     }
+
+     static void play_clip(int clip_idx, int vol_q8 = 230) {
+         if (clip_idx < 0 || clip_idx >= (int)g_clips.size()) return;
+         int slot = 0;
+         for (int i = 0; i < MAX_VOICES; ++i) {
+             if (!g_voices[i].active) { slot = i; break; }
+             if (g_voices[i].frame_pos > g_voices[slot].frame_pos) slot = i;
+         }
+         g_voices[slot].clip_idx = clip_idx;
+         g_voices[slot].frame_pos = 0;
+         g_voices[slot].volume_q8 = vol_q8;
+         g_voices[slot].active = true;
+     }
+
+     static void draw_tex_scaled(int tex_idx, float cx, float cy, float sc_x, float sc_y, bool flip_x = false) {
+         if (tex_idx < 0 || tex_idx >= (int)g_textures.size()) return;
+         const TextureRGBA& t = g_textures[tex_idx];
+         if (t.w <= 0 || t.h <= 0 || t.px.empty()) return;
+
+         int dw = std::max(1, (int)std::lround((float)t.w * sc_x));
+         int dh = std::max(1, (int)std::lround((float)t.h * sc_y));
+         int sx0 = (int)std::lround(cx) - dw / 2;
+         int sy0 = (int)std::lround(cy) - dh / 2;
+
+         int xs = std::max(0, sx0), xe = std::min(SCREEN_W, sx0 + dw);
+         int ys = std::max(0, sy0), ye = std::min(SCREEN_H, sy0 + dh);
+         if (xs >= xe || ys >= ye) return;
+
+         const uint32_t inv_w = (uint32_t)((t.w << 16) / dw);
+         const uint32_t inv_h = (uint32_t)((t.h << 16) / dh);
+
+         for (int y = ys; y < ye; ++y) {
+             int ty = std::min(t.h - 1, (int)(((y - sy0) * inv_h) >> 16));
+             const uint32_t* srow = &t.px[(size_t)ty * (size_t)t.w];
+             uint32_t* drow = &g_fb32[y * SCREEN_W];
+             for (int x = xs; x < xe; ++x) {
+                 int tx = std::min(t.w - 1, (int)(((x - sx0) * inv_w) >> 16));
+                 if (flip_x) tx = (t.w - 1) - tx;
+                 uint32_t sp = srow[tx];
+                 uint32_t sa = sp >> 24;
+                 if (sa == 0) continue;
+                 if (sa >= 250) {
+                     drow[x] = sp | 0xFF000000u;
+                 } else {
+                     uint32_t dp = drow[x];
+                     uint32_t ia = 255u - sa;
+                     uint32_t r = ((((sp >> 16) & 0xFFu) * sa) + (((dp >> 16) & 0xFFu) * ia)) >> 8;
+                     uint32_t g = ((((sp >> 8)  & 0xFFu) * sa) + (((dp >> 8)  & 0xFFu) * ia)) >> 8;
+                     uint32_t b = ((( sp        & 0xFFu) * sa) + (( dp        & 0xFFu) * ia)) >> 8;
+                     drow[x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+                 }
+             }
+         }
+     }
+
+     static float entity_effective_scale(const SpriteEntity& s) {
+         float sc = s.scale;
+         if (s.depth_scale) {
+             float t = std::max(0.0f, std::min(1.0f, (s.y - 105.0f) / 120.0f));
+             sc *= (0.78f + 0.30f * t);
+         }
+         if (s.bounce_t > 0.0f) {
+             sc *= (1.0f + 0.14f * std::sin(s.bounce_t * 20.0f));
+         }
+         return sc;
+     }
+
+     static void clear_coloring_canvas() {
+         std::fill(g_paint_canvas, g_paint_canvas + SCREEN_W * SCREEN_H, 0xFFFFFFFFu);
+     }
+
+     static bool is_lineart_border(int x, int y) {
+         if (g_lineart_tex < 0 || g_lineart_tex >= (int)g_textures.size()) return false;
+         const TextureRGBA& t = g_textures[g_lineart_tex];
+         int tx = (x * t.w) / SCREEN_W;
+         int ty = (y * t.h) / SCREEN_H;
+         uint32_t p = t.px[(size_t)ty * (size_t)t.w + (size_t)tx];
+         uint32_t a = p >> 24;
+         uint32_t luma = (((p >> 16) & 0xFFu) + ((p >> 8) & 0xFFu) + (p & 0xFFu)) / 3u;
+         return (a > 128u && luma < 110u);
+     }
+
+     static void paint_dab(int cx, int cy, int r, uint32_t col) {
+         int r2 = r * r;
+         int ys = std::max(26, cy - r), ye = std::min(SCREEN_H - 26, cy + r);
+         int xs = std::max(0, cx - r),  xe = std::min(SCREEN_W - 1, cx + r);
+         for (int y = ys; y <= ye; ++y) {
+             int dy = y - cy;
+             for (int x = xs; x <= xe; ++x) {
+                 int dx = x - cx;
+                 if (dx * dx + dy * dy <= r2) {
+                     g_paint_canvas[y * SCREEN_W + x] = col;
+                 }
+             }
+         }
+     }
+
+     static void paint_stroke(int x0, int y0, int x1, int y1, int r, uint32_t col) {
+         int dx = std::abs(x1 - x0), sx = (x0 < x1) ? 1 : -1;
+         int dy = -std::abs(y1 - y0), sy = (y0 < y1) ? 1 : -1;
+         int err = dx + dy;
+         for (;;) {
+             paint_dab(x0, y0, r, col);
+             if (x0 == x1 && y0 == y1) break;
+             int e2 = 2 * err;
+             if (e2 >= dy) { err += dy; x0 += sx; }
+             if (e2 <= dx) { err += dx; y0 += sy; }
+         }
+     }
+
+     static void flood_fill_canvas(int sx, int sy, uint32_t fill_col) {
+         if (sx < 0 || sx >= SCREEN_W || sy < 26 || sy >= SCREEN_H - 26) return;
+         if (is_lineart_border(sx, sy)) return;
+         uint32_t target = g_paint_canvas[sy * SCREEN_W + sx];
+         if (target == fill_col) return;
+
+         static std::vector<int32_t> stack;
+         stack.clear();
+         stack.push_back((sy << 16) | sx);
+         static uint8_t visited[SCREEN_W * SCREEN_H];
+         std::memset(visited, 0, sizeof(visited));
+
+         while (!stack.empty()) {
+             int32_t v = stack.back();
+             stack.pop_back();
+             int x = v & 0xFFFF;
+             int y = v >> 16;
+             int idx = y * SCREEN_W + x;
+             if (visited[idx]) continue;
+             if (g_paint_canvas[idx] != target || is_lineart_border(x, y)) continue;
+
+             int lx = x;
+             while (lx > 0 && !visited[y * SCREEN_W + lx - 1] &&
+                    g_paint_canvas[y * SCREEN_W + lx - 1] == target && !is_lineart_border(lx - 1, y)) {
+                 --lx;
+             }
+             int rx = x;
+             while (rx + 1 < SCREEN_W && !visited[y * SCREEN_W + rx + 1] &&
+                    g_paint_canvas[y * SCREEN_W + rx + 1] == target && !is_lineart_border(rx + 1, y)) {
+                 ++rx;
+             }
+             for (int px = lx; px <= rx; ++px) {
+                 g_paint_canvas[y * SCREEN_W + px] = fill_col;
+                 visited[y * SCREEN_W + px] = 1;
+                 if (y - 1 >= 26 && !visited[(y - 1) * SCREEN_W + px] &&
+                     g_paint_canvas[(y - 1) * SCREEN_W + px] == target && !is_lineart_border(px, y - 1)) {
+                     stack.push_back(((y - 1) << 16) | px);
+                 }
+                 if (y + 1 < SCREEN_H - 26 && !visited[(y + 1) * SCREEN_W + px] &&
+                     g_paint_canvas[(y + 1) * SCREEN_W + px] == target && !is_lineart_border(px, y + 1)) {
+                     stack.push_back(((y + 1) << 16) | px);
+                 }
+             }
+         }
+     }
+
+     static uint32_t parse_hex_color(const std::string& s, uint32_t def_val) {
+         if (s.empty()) return def_val;
+         const char* p = s.c_str();
+         if (p[0] == '#') ++p;
+         else if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) p += 2;
+         uint32_t v = (uint32_t)std::strtoul(p, nullptr, 16);
+         if (std::strlen(p) <= 6) v |= 0xFF000000u;
+         return v;
+     }
+
+     static void load_roster_if_present() {
+         g_roster.clear();
+         std::string rpath = g_root_dir + "/roster.blu";
+         std::ifstream in(rpath);
+         if (!in.is_open()) return;
+         std::string line;
+         while (std::getline(in, line)) {
+             if (!line.empty() && line.back() == '\r') line.pop_back();
+             if (line.empty() || line[0] == '#') continue;
+             std::istringstream ss(line);
+             std::string cmd;
+             ss >> cmd;
+             if (cmd == "roster_char") {
+                 RosterCharDef rc;
+                 ss >> rc.id >> rc.name >> rc.png_rel >> rc.vo_rel >> rc.default_scale;
+                 if (rc.default_scale <= 0.0f) rc.default_scale = 1.0f;
+                 if (!rc.id.empty() && !rc.png_rel.empty()) g_roster.push_back(std::move(rc));
+             }
+         }
+     }
+
+     static bool load_scene_file(const std::string& scene_rel) {
+         std::string full = g_root_dir + "/" + scene_rel;
+         std::ifstream in(full);
+         if (!in.is_open()) return false;
+
+         g_cur_scene_rel = scene_rel;
+         for (int i = 0; i < MAX_VOICES; ++i) g_voices[i].active = false;
+         g_textures.clear();
+         g_clips.clear();
+         g_sprites.clear();
+         g_anchors.clear();
+         g_hub_cards.clear();
+
+         g_drag_idx = -1;
+         g_pan_active = false;
+         g_tray_open = false;
+         g_cam_x = 0.0f;
+         g_room_w = 640.0f;
+         g_sky_col = 0xFF88CCF9u;
+         g_floor_col = 0xFF7EC57Du;
+         g_horizon_y = 175;
+         g_sfx_tap = -1;
+         g_sfx_paint = -1;
+         g_home_tex = -1;
+         g_lineart_tex = -1;
+         g_prev_page_scene.clear();
+         g_next_page_scene.clear();
+
+         // Auto-infer default mode from filename before explicit 'mode' directive
+         if (scene_rel.find("hub") != std::string::npos) g_mode = SceneMode::Hub;
+         else if (scene_rel.find("color") != std::string::npos) g_mode = SceneMode::Coloring;
+         else if (scene_rel.find("main") != std::string::npos) g_mode = SceneMode::Menu;
+         else g_mode = SceneMode::Room;
+
+         if (file_exists(g_root_dir + "/tex/ui/home_btn.png"))
+             g_home_tex = get_or_load_texture("tex/ui/home_btn.png");
+         if (file_exists(g_root_dir + "/audio/sfx_tap.wav"))
+             g_sfx_tap = get_or_load_wav("audio/sfx_tap.wav");
+
+         std::string new_bgm_rel;
+         int entry_vo_idx = -1;
+
+         std::string line;
+         while (std::getline(in, line)) {
+             if (!line.empty() && line.back() == '\r') line.pop_back();
+             size_t first = line.find_first_not_of(" \t");
+             if (first == std::string::npos || line[first] == '#') continue;
+             std::istringstream ss(line.substr(first));
+             std::string cmd;
+             ss >> cmd;
+
+             if (cmd == "mode") {
+                 std::string m; ss >> m;
+                 if (m == "menu" || m == "title") g_mode = SceneMode::Menu;
+                 else if (m == "hub") g_mode = SceneMode::Hub;
+                 else if (m == "coloring" || m == "paint") g_mode = SceneMode::Coloring;
+                 else g_mode = SceneMode::Room;
+             } else if (cmd == "room_width" || cmd == "width") {
+                 ss >> g_room_w;
+             } else if (cmd == "cam_start") {
+                 ss >> g_cam_x;
+             } else if (cmd == "sky_color" || cmd == "bg_top") {
+                 std::string c; ss >> c; g_sky_col = parse_hex_color(c, g_sky_col);
+             } else if (cmd == "floor_color" || cmd == "bg_bot") {
+                 std::string c; ss >> c; g_floor_col = parse_hex_color(c, g_floor_col);
+             } else if (cmd == "horizon_y") {
+                 ss >> g_horizon_y;
+             } else if (cmd == "bgm" || cmd == "music") {
+                 ss >> new_bgm_rel;
+             } else if (cmd == "vo" || cmd == "voice" || cmd == "entry_vo") {
+                 std::string rel; ss >> rel;
+                 entry_vo_idx = get_or_load_wav(rel);
+             } else if (cmd == "tap_sfx" || cmd == "sfx_tap") {
+                 std::string rel; ss >> rel;
+                 g_sfx_tap = get_or_load_wav(rel);
+             } else if (cmd == "paint_sfx" || cmd == "sfx_paint") {
+                 std::string rel; ss >> rel;
+                 g_sfx_paint = get_or_load_wav(rel);
+             } else if (cmd == "bg" || cmd == "background") {
+                 std::string rel; ss >> rel;
+                 SpriteEntity s;
+                 s.id = "room_bg";
+                 s.tex_idx = get_or_load_texture(rel);
+                 if (s.tex_idx >= 0) {
+                     const TextureRGBA& t = g_textures[s.tex_idx];
+                     if (g_mode == SceneMode::Menu || g_mode == SceneMode::Hub) {
+                         s.world_space = false;
+                         s.x = SCREEN_W * 0.5f;
+                         s.y = SCREEN_H * 0.5f;
+                         s.scale = std::max((float)SCREEN_W / std::max(1, t.w), (float)SCREEN_H / std::max(1, t.h));
+                     } else {
+                         s.world_space = true;
+                         s.scale = (float)SCREEN_H / std::max(1, t.h);
+                         float scaled_w = t.w * s.scale;
+                         if (scaled_w > g_room_w) g_room_w = scaled_w;
+                         s.x = scaled_w * 0.5f;
+                         s.y = SCREEN_H * 0.5f;
+                     }
+                     s.z_layer = 0;
+                     g_sprites.push_back(std::move(s));
+                 }
+             } else if (cmd == "page" || cmd == "coloring_page" || cmd == "lineart") {
+                 std::string rel; ss >> rel;
+                 g_mode = SceneMode::Coloring;
+                 g_lineart_tex = get_or_load_texture(rel);
+                 ss >> g_prev_page_scene >> g_next_page_scene;
+             } else if (cmd == "canvas") {
+                 std::string rel; ss >> rel;
+                 g_mode = SceneMode::Coloring;
+                 g_lineart_tex = get_or_load_texture(rel);
+                 ss >> g_prev_page_scene >> g_next_page_scene;
+             } else if (cmd == "link" || cmd == "goto" || cmd == "target") {
+                 std::string sid, tgt;
+                 ss >> sid >> tgt;
+                 for (auto& sp : g_sprites) {
+                     if (sp.id == sid) { sp.target_scene = tgt; sp.tappable = true; }
+                 }
+             } else if (cmd == "anchor") {
+                 AnchorSpot a;
+                 ss >> a.x >> a.y >> a.radius >> a.tag;
+                 if (a.radius <= 0.0f) a.radius = 26.0f;
+                 g_anchors.push_back(std::move(a));
+             } else if (cmd == "card" || cmd == "hub_card") {
+                 // hub_card <id> <label> <png> <target.blu>
+                 SpriteEntity c;
+                 std::string rel;
+                 ss >> c.id >> c.label >> rel >> c.target_scene;
+                 std::replace(c.label.begin(), c.label.end(), '_', ' ');
+                 c.tex_idx = get_or_load_texture(rel);
+                 c.world_space = false;
+                 c.tappable = true;
+                 c.z_layer = 25;
+                 g_hub_cards.push_back(std::move(c));
+             } else if (cmd == "button" || cmd == "portal" || cmd == "nav") {
+                 // button <id> <png> <x> <y> <scale> <target.blu> [label]
+                 SpriteEntity s;
+                 std::string rel;
+                 ss >> s.id >> rel >> s.x >> s.y >> s.scale >> s.target_scene >> s.label;
+                 std::replace(s.label.begin(), s.label.end(), '_', ' ');
+                 if (s.scale <= 0.0f) s.scale = 1.0f;
+                 s.tex_idx = get_or_load_texture(rel);
+                 s.world_space = false;
+                 s.tappable = true;
+                 s.z_layer = 30;
+                 g_sprites.push_back(std::move(s));
+             } else if (cmd == "char" || cmd == "character") {
+                 // char <id> <png> <x> <y> [scale] [vo.wav] [alt_png|-]
+                 SpriteEntity s;
+                 std::string rel, sfx_rel, alt_rel;
+                 ss >> s.id >> rel >> s.x >> s.y;
+                 if (s.id.rfind("char_", 0) != 0) s.id = "char_" + s.id;
+                 if (!(ss >> s.scale) || s.scale <= 0.0f) s.scale = 1.0f;
+                 if (ss >> sfx_rel) s.sfx_idx = get_or_load_wav(sfx_rel);
+                 if (ss >> alt_rel && alt_rel != "-") {
+                     s.alt_tex_idx = get_or_load_texture(alt_rel);
+                 } else if (rel.size() > 4 && rel.substr(rel.size() - 4) == ".png") {
+                     std::string auto_alt = rel.substr(0, rel.size() - 4) + "_alt.png";
+                     if (file_exists(g_root_dir + "/" + auto_alt)) s.alt_tex_idx = get_or_load_texture(auto_alt);
+                 }
+                 s.tex_idx = get_or_load_texture(rel);
+                 s.world_space = true;
+                 s.draggable = true;
+                 s.tappable = true;
+                 s.depth_scale = true;
+                 s.z_layer = 15;
+                 g_sprites.push_back(std::move(s));
+             } else if (cmd == "prop") {
+                 // prop <id> <png> <x> <y> [scale] [drag:0|1] [tap:0|1] [sfx.wav|-] [alt_png|-] [z_layer] [is_food:0|1]
+                 SpriteEntity s;
+                 std::string rel, sfx_rel, alt_rel;
+                 int dr = 1, tp = 1, food_flag = 0;
+                 ss >> s.id >> rel >> s.x >> s.y;
+                 if (!(ss >> s.scale) || s.scale <= 0.0f) s.scale = 1.0f;
+                 if (ss >> dr) s.draggable = (dr != 0); else s.draggable = true;
+                 if (ss >> tp) s.tappable = (tp != 0);  else s.tappable = true;
+                 if (ss >> sfx_rel) s.sfx_idx = get_or_load_wav(sfx_rel);
+                 if (ss >> alt_rel) s.alt_tex_idx = get_or_load_texture(alt_rel);
+                 if (!(ss >> s.z_layer)) s.z_layer = s.draggable ? 12 : 6;
+                 if (ss >> food_flag) s.is_food = (food_flag != 0);
+                 else if (s.id.find("food_") != std::string::npos) s.is_food = true;
+                 s.tex_idx = get_or_load_texture(rel);
+                 s.world_space = true;
+                 g_sprites.push_back(std::move(s));
+             } else if (cmd == "spawner") {
+                 // spawner <id> <png> <x> <y> <scale> <spawn_png> [sfx.wav|-] [is_food:0|1] [z_layer]
+                 SpriteEntity s;
+                 std::string rel, spawn_rel, sfx_rel;
+                 int food_flag = 0;
+                 ss >> s.id >> rel >> s.x >> s.y >> s.scale >> spawn_rel;
+                 if (s.scale <= 0.0f) s.scale = 1.0f;
+                 if (ss >> sfx_rel) s.sfx_idx = get_or_load_wav(sfx_rel);
+                 if (ss >> food_flag) s.spawn_is_food = (food_flag != 0);
+                 if (!(ss >> s.z_layer)) s.z_layer = 9;
+                 s.tex_idx = get_or_load_texture(rel);
+                 s.spawn_tex_idx = get_or_load_texture(spawn_rel);
+                 s.world_space = true;
+                 s.draggable = false;
+                 s.tappable = true;
+                 g_sprites.push_back(std::move(s));
+             } else if (cmd == "sprite") {
+                 // Compatible with starter format AND extended target_scene/sfx:
+                 // sprite <id> <png> <x> <y> <scale> <world:0|1> <drag:0|1> <tap:0|1> [target.blu|-] [sfx.wav|-]
+                 SpriteEntity s;
+                 std::string rel, target_or_dash, sfx_rel;
+                 int ws = 1, dr = 0, tp = 0;
+                 ss >> s.id >> rel >> s.x >> s.y >> s.scale >> ws >> dr >> tp;
+                 if (s.scale <= 0.0f) s.scale = 1.0f;
+                 if (ss >> target_or_dash && target_or_dash != "-") s.target_scene = target_or_dash;
+                 if (ss >> sfx_rel && sfx_rel != "-") s.sfx_idx = get_or_load_wav(sfx_rel);
+                 s.tex_idx = get_or_load_texture(rel);
+                 s.world_space = (ws != 0);
+                 s.draggable = (dr != 0);
+                 s.tappable = (tp != 0) || !s.target_scene.empty();
+                 if (s.id == "bg" || s.id.find("_bg") != std::string::npos) s.z_layer = 0;
+                 else if (!s.world_space) s.z_layer = 30;
+                 else if (s.draggable) s.z_layer = 14;
+                 else s.z_layer = 8;
+                 g_sprites.push_back(std::move(s));
+             }
+         }
+
+         if (g_mode == SceneMode::Coloring) {
+             if (g_lineart_tex < 0 && !g_sprites.empty()) g_lineart_tex = g_sprites[0].tex_idx;
+             clear_coloring_canvas();
+             if (g_sfx_paint < 0 && file_exists(g_root_dir + "/audio/sfx_paint.wav"))
+                 g_sfx_paint = get_or_load_wav("audio/sfx_paint.wav");
+         }
+
+         if (!new_bgm_rel.empty() && new_bgm_rel != "-") {
+             if (new_bgm_rel != g_cur_bgm_rel) {
+                 if (g_bgm.open_wav(g_root_dir + "/" + new_bgm_rel)) {
+                     g_cur_bgm_rel = new_bgm_rel;
+                 }
+             }
+         }
+         if (entry_vo_idx >= 0) {
+             play_clip(entry_vo_idx, 245);
+         }
+         return true;
+     }
+
+     static void spawn_or_toggle_roster_char(const RosterCharDef& rc) {
+         for (auto it = g_sprites.begin(); it != g_sprites.end(); ++it) {
+             if (it->id == "char_" + rc.id) {
+                 g_sprites.erase(it);
+                 play_clip(g_sfx_tap, 200);
+                 return;
+             }
+         }
+         SpriteEntity s;
+         s.id = "char_" + rc.id;
+         s.tex_idx = get_or_load_texture(rc.png_rel);
+         if (rc.png_rel.size() > 4 && rc.png_rel.substr(rc.png_rel.size() - 4) == ".png") {
+             std::string auto_alt = rc.png_rel.substr(0, rc.png_rel.size() - 4) + "_alt.png";
+             if (file_exists(g_root_dir + "/" + auto_alt)) s.alt_tex_idx = get_or_load_texture(auto_alt);
+         }
+         s.sfx_idx = get_or_load_wav(rc.vo_rel);
+         s.x = g_cam_x + SCREEN_W * 0.5f;
+         s.y = 162.0f;
+         s.scale = rc.default_scale;
+         s.world_space = true;
+         s.draggable = true;
+         s.tappable = true;
+         s.depth_scale = true;
+         s.z_layer = 15;
+         if (s.sfx_idx >= 0) play_clip(s.sfx_idx, 240);
+         else play_clip(g_sfx_tap, 200);
+         g_sprites.push_back(std::move(s));
+     }
+
+     static void poll_stylus(int& tx, int& ty, bool& down) {
+         tx = 160; ty = 120; down = false;
+         if (host_touch_fn) {
+             int hx = 160, hy = 120, hd = 0;
+             if (host_touch_fn(&hx, &hy, &hd) != 0) {
+                 tx = std::max(0, std::min(SCREEN_W - 1, hx));
+                 ty = std::max(0, std::min(SCREEN_H - 1, hy));
+                 down = (hd != 0);
+                 return;
+             }
+         }
+         if (input_state_cb) {
+             int16_t p  = input_state_cb(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_PRESSED);
+             int16_t px = input_state_cb(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_X);
+             int16_t py = input_state_cb(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_Y);
+             down = (p != 0);
+             tx = std::max(0, std::min(SCREEN_W - 1, ((int)px + 0x7FFF) * SCREEN_W / 0xFFFF));
+             ty = std::max(0, std::min(SCREEN_H - 1, ((int)py + 0x7FFF) * SCREEN_H / 0xFFFF));
+         }
+     }
+
+     static uint16_t poll_joypad_mask() {
+         uint16_t m = 0;
+         if (!input_state_cb) return 0;
+         for (unsigned id = 0; id <= 11; ++id) {
+             if (input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, id)) m |= (uint16_t)(1u << id);
+         }
+         return m;
+     }
+
+     static void run_coloring_mode(int tx, int ty, bool touch_down, bool just_pressed, uint16_t joy_pressed) {
+         if ((joy_pressed & (1u << RETRO_DEVICE_ID_JOYPAD_START)) && file_exists(g_root_dir + "/hub.blu")) {
+             g_pending_scene = "hub.blu";
+             return;
+         }
+         if ((joy_pressed & (1u << RETRO_DEVICE_ID_JOYPAD_L)) && !g_prev_page_scene.empty() && g_prev_page_scene != "-") {
+             g_pending_scene = g_prev_page_scene;
+             return;
+         }
+         if ((joy_pressed & (1u << RETRO_DEVICE_ID_JOYPAD_R)) && !g_next_page_scene.empty() && g_next_page_scene != "-") {
+             g_pending_scene = g_next_page_scene;
+             return;
+         }
+
+         if (just_pressed) {
+             // Top bar (y < 26): [Home] [BrushS/M/L] [Bucket] [Clear] [Prev] [Next]
+             if (ty < 26) {
+                 play_clip(g_sfx_tap, 210);
+                 if (tx < 36) {
+                     if (file_exists(g_root_dir + "/hub.blu")) g_pending_scene = "hub.blu";
+                     else if (file_exists(g_root_dir + "/main.blu")) g_pending_scene = "main.blu";
+                 } else if (tx >= 40 && tx < 96) {
+                     g_bucket_tool = false;
+                     g_brush_r = (g_brush_r == 3) ? 6 : ((g_brush_r == 6) ? 10 : 3);
+                 } else if (tx >= 100 && tx < 156) {
+                     g_bucket_tool = !g_bucket_tool;
+                 } else if (tx >= 160 && tx < 214) {
+                     clear_coloring_canvas();
+                 } else if (tx >= 220 && tx < 268 && !g_prev_page_scene.empty() && g_prev_page_scene != "-") {
+                     g_pending_scene = g_prev_page_scene;
+                 } else if (tx >= 270 && !g_next_page_scene.empty() && g_next_page_scene != "-") {
+                     g_pending_scene = g_next_page_scene;
+                 }
+                 return;
+             }
+             // Bottom palette bar (y >= 214): 12 color swatches (26px wide each)
+             if (ty >= SCREEN_H - 26) {
+                 int idx = std::min(11, std::max(0, (tx - 4) / 26));
+                 g_color_idx = idx;
+                 play_clip(g_sfx_tap, 210);
+                 return;
+             }
+             // Canvas tap/stroke
+             if (g_bucket_tool) {
+                 flood_fill_canvas(tx, ty, kBlueyPalette[g_color_idx]);
+                 play_clip((g_sfx_paint >= 0) ? g_sfx_paint : g_sfx_tap, 210);
+             } else {
+                 paint_dab(tx, ty, g_brush_r, kBlueyPalette[g_color_idx]);
+                 g_last_paint_x = tx;
+                 g_last_paint_y = ty;
+                 play_clip((g_sfx_paint >= 0) ? g_sfx_paint : g_sfx_tap, 180);
+             }
+         } else if (touch_down && !g_bucket_tool && ty >= 26 && ty < SCREEN_H - 26) {
+             if (g_last_paint_x >= 0) {
+                 paint_stroke(g_last_paint_x, g_last_paint_y, tx, ty, g_brush_r, kBlueyPalette[g_color_idx]);
+             } else {
+                 paint_dab(tx, ty, g_brush_r, kBlueyPalette[g_color_idx]);
+             }
+             g_last_paint_x = tx;
+             g_last_paint_y = ty;
+             if (g_paint_sfx_cd <= 0 && g_sfx_paint >= 0) {
+                 play_clip(g_sfx_paint, 140);
+                 g_paint_sfx_cd = 18;
+             }
+         } else {
+             g_last_paint_x = g_last_paint_y = -1;
+         }
+         if (g_paint_sfx_cd > 0) --g_paint_sfx_cd;
+
+         // Composite canvas + multiplied lineart
+         std::memcpy(g_fb32, g_paint_canvas, sizeof(g_fb32));
+         if (g_lineart_tex >= 0 && g_lineart_tex < (int)g_textures.size()) {
+             const TextureRGBA& t = g_textures[g_lineart_tex];
+             for (int y = 26; y < SCREEN_H - 26; ++y) {
+                 int ly = (y * t.h) / SCREEN_H;
+                 const uint32_t* srow = &t.px[(size_t)ly * (size_t)t.w];
+                 uint32_t* drow = &g_fb32[y * SCREEN_W];
+                 for (int x = 0; x < SCREEN_W; ++x) {
+                     uint32_t sp = srow[(x * t.w) / SCREEN_W];
+                     uint32_t sa = sp >> 24;
+                     if (sa < 20) continue;
+                     // Multiply blend so black outlines stay crisp over painted colors while white paper stays transparent
+                     uint32_t dp = drow[x];
+                     uint32_t sr = (sp >> 16) & 0xFFu, sg = (sp >> 8) & 0xFFu, sb = sp & 0xFFu;
+                     uint32_t mr = (((dp >> 16) & 0xFFu) * sr) >> 8;
+                     uint32_t mg = (((dp >> 8)  & 0xFFu) * sg) >> 8;
+                     uint32_t mb = (( dp        & 0xFFu) * sb) >> 8;
+                     uint32_t ia = 255u - sa;
+                     uint32_t r = (mr * sa + ((dp >> 16) & 0xFFu) * ia) >> 8;
+                     uint32_t g = (mg * sa + ((dp >> 8)  & 0xFFu) * ia) >> 8;
+                     uint32_t b = (mb * sa + ( dp        & 0xFFu) * ia) >> 8;
+                     drow[x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+                 }
+             }
+         }
+
+         // Top toolbar
+         fill_rect(0, 0, SCREEN_W, 26, 0xEE2B4C7Eu);
+         fill_rect(4, 3, 30, 20, 0xFFF29C4Bu);
+         draw_text_centered(19, 9, "HUB", 0xFFFFFFFFu);
+
+         fill_rect(40, 3, 54, 20, !g_bucket_tool ? 0xFF6CC267u : 0xFF456B9Eu);
+         draw_text_centered(67, 9, (g_brush_r == 3) ? "PEN S" : ((g_brush_r == 6) ? "PEN M" : "PEN L"), 0xFFFFFFFFu);
+
+         fill_rect(100, 3, 54, 20, g_bucket_tool ? 0xFF6CC267u : 0xFF456B9Eu);
+         draw_text_centered(127, 9, "FILL", 0xFFFFFFFFu);
+
+         fill_rect(160, 3, 52, 20, 0xFFE56B55u);
+         draw_text_centered(186, 9, "CLEAR", 0xFFFFFFFFu);
+
+         if (!g_prev_page_scene.empty() && g_prev_page_scene != "-") {
+             fill_rect(220, 3, 44, 20, 0xFF59B6F0u);
+             draw_text_centered(242, 9, "PREV", 0xFFFFFFFFu);
+         }
+         if (!g_next_page_scene.empty() && g_next_page_scene != "-") {
+             fill_rect(270, 3, 46, 20, 0xFF59B6F0u);
+             draw_text_centered(293, 9, "NEXT", 0xFFFFFFFFu);
+         }
+
+         // Bottom 12-color palette bar
+         fill_rect(0, SCREEN_H - 26, SCREEN_W, 26, 0xEE2B4C7Eu);
+         for (int i = 0; i < 12; ++i) {
+             int sx = 4 + i * 26;
+             if (i == g_color_idx) fill_rect(sx - 2, SCREEN_H - 25, 26, 24, 0xFFFFF176u);
+             fill_rect(sx, SCREEN_H - 23, 22, 20, kBlueyPalette[i]);
+         }
+     }
+
+     static void run_hub_or_room_mode(int tx, int ty, bool touch_down, bool just_pressed, bool just_released, uint16_t joy_now, uint16_t joy_pressed) {
+         // Hardware buttons
+         if (g_mode == SceneMode::Room) {
+             if (joy_now & (1u << RETRO_DEVICE_ID_JOYPAD_LEFT))  g_cam_x -= 4.5f;
+             if (joy_now & (1u << RETRO_DEVICE_ID_JOYPAD_RIGHT)) g_cam_x += 4.5f;
+             if ((joy_pressed & (1u << RETRO_DEVICE_ID_JOYPAD_START)) && file_exists(g_root_dir + "/hub.blu")) {
+                 g_pending_scene = "hub.blu";
+                 return;
+             }
+             if ((joy_pressed & ((1u << RETRO_DEVICE_ID_JOYPAD_Y) | (1u << RETRO_DEVICE_ID_JOYPAD_SELECT))) && !g_roster.empty()) {
+                 g_tray_open = !g_tray_open;
+                 play_clip(g_sfx_tap, 200);
+             }
+         } else if (g_mode == SceneMode::Hub && !g_hub_cards.empty()) {
+             int total_pages = ((int)g_hub_cards.size() + 5) / 6;
+             if (joy_pressed & ((1u << RETRO_DEVICE_ID_JOYPAD_LEFT) | (1u << RETRO_DEVICE_ID_JOYPAD_L)))
+                 g_hub_page = (g_hub_page + total_pages - 1) % total_pages;
+             if (joy_pressed & ((1u << RETRO_DEVICE_ID_JOYPAD_RIGHT) | (1u << RETRO_DEVICE_ID_JOYPAD_R)))
+                 g_hub_page = (g_hub_page + 1) % total_pages;
+         } else if (g_mode == SceneMode::Menu) {
+             if (joy_pressed & ((1u << RETRO_DEVICE_ID_JOYPAD_START) | (1u << RETRO_DEVICE_ID_JOYPAD_A))) {
+                 if (file_exists(g_root_dir + "/hub.blu")) g_pending_scene = "hub.blu";
+             }
+         }
+
+         // Build draw/hit order sorted by z_layer then foot Y
+         std::vector<int> draw_order(g_sprites.size());
+         for (size_t i = 0; i < g_sprites.size(); ++i) draw_order[i] = (int)i;
+         std::stable_sort(draw_order.begin(), draw_order.end(), [](int a, int b) {
+             if (g_sprites[a].z_layer != g_sprites[b].z_layer)
+                 return g_sprites[a].z_layer < g_sprites[b].z_layer;
+             return g_sprites[a].y < g_sprites[b].y;
+         });
+
+         if (just_pressed) {
+             g_press_start_x = tx;
+             g_press_start_y = ty;
+
+             // 1. Room HUD buttons: Top-Right Home (288..318, 2..28) & Top-Left Character Drawer (2..46, 2..26)
+             if (g_mode == SceneMode::Room) {
+                 if (tx >= SCREEN_W - 34 && ty <= 30 && file_exists(g_root_dir + "/hub.blu")) {
+                     play_clip(g_sfx_tap, 220);
+                     g_pending_scene = "hub.blu";
+                     return;
+                 }
+                 if (!g_roster.empty() && tx <= 52 && ty <= 26) {
+                     g_tray_open = !g_tray_open;
+                     play_clip(g_sfx_tap, 210);
+                     return;
+                 }
+                 if (g_tray_open && ty >= 28 && ty <= 78) {
+                     if (tx < 24) {
+                         g_tray_scroll = std::max(0, g_tray_scroll - 4);
+                         play_clip(g_sfx_tap, 190);
+                     } else if (tx >= SCREEN_W - 24) {
+                         if (g_tray_scroll + 5 < (int)g_roster.size()) g_tray_scroll += 4;
+                         play_clip(g_sfx_tap, 190);
+                     } else {
+                         int slot = (tx - 26) / 54;
+                         int ridx = g_tray_scroll + slot;
+                         if (slot >= 0 && slot < 5 && ridx >= 0 && ridx < (int)g_roster.size()) {
+                             spawn_or_toggle_roster_char(g_roster[ridx]);
+                         }
+                     }
+                     return;
+                 }
+             }
+
+             // 2. Hub paginated 3x2 card grid
+             if (g_mode == SceneMode::Hub && !g_hub_cards.empty()) {
+                 int total_pages = ((int)g_hub_cards.size() + 5) / 6;
+                 if (total_pages > 1 && ty >= 96 && ty <= 144) {
+                     if (tx < 24) { g_hub_page = (g_hub_page + total_pages - 1) % total_pages; play_clip(g_sfx_tap, 210); return; }
+                     if (tx >= SCREEN_W - 24) { g_hub_page = (g_hub_page + 1) % total_pages; play_clip(g_sfx_tap, 210); return; }
+                 }
+                 int base_idx = g_hub_page * 6;
+                 for (int slot = 0; slot < 6; ++slot) {
+                     int cidx = base_idx + slot;
+                     if (cidx >= (int)g_hub_cards.size()) break;
+                     int col = slot % 3, row = slot / 3;
+                     int cx = 66 + col * 94;
+                     int cy = 78 + row * 92;
+                     if (std::abs(tx - cx) <= 42 && std::abs(ty - cy) <= 38) {
+                         play_clip(g_sfx_tap, 220);
+                         if (!g_hub_cards[cidx].target_scene.empty())
+                             g_pending_scene = g_hub_cards[cidx].target_scene;
+                         return;
+                     }
+                 }
+             }
+
+             // 3. Topmost sprite hit-test
+             for (int oi = (int)draw_order.size() - 1; oi >= 0; --oi) {
+                 int idx = draw_order[oi];
+                 SpriteEntity& s = g_sprites[idx];
+                 if (!s.draggable && !s.tappable && s.target_scene.empty()) continue;
+                 int use_tex = (s.alt_state && s.alt_tex_idx >= 0) ? s.alt_tex_idx : s.tex_idx;
+                 if (use_tex < 0 || use_tex >= (int)g_textures.size()) continue;
+                 const TextureRGBA& t = g_textures[use_tex];
+                 float sc = entity_effective_scale(s);
+                 float hw = std::max(14.0f, (t.w * sc) * 0.5f);
+                 float hh = std::max(14.0f, (t.h * sc) * 0.5f);
+                 float sx = s.x - (s.world_space ? g_cam_x : 0.0f);
+                 if (tx >= sx - hw && tx <= sx + hw && ty >= s.y - hh && ty <= s.y + hh) {
+                     play_clip((s.sfx_idx >= 0) ? s.sfx_idx : g_sfx_tap, 235);
+                     if (s.tappable) s.bounce_t = 0.35f;
+                     if (s.alt_tex_idx >= 0 && !s.draggable) s.alt_state = !s.alt_state;
+                     if (s.spawn_tex_idx >= 0 && !s.draggable) {
+                         // Cap active spawned items at 24 so room RAM/perf stays locked at 60fps
+                         int spawned_cnt = 0;
+                         for (const auto& ex : g_sprites) if (ex.id.rfind("spawned_", 0) == 0) ++spawned_cnt;
+                         if (spawned_cnt < 24) {
+                             SpriteEntity sp;
+                             sp.id = "spawned_" + s.id + "_" + std::to_string(++s.spawn_seq);
+                             sp.tex_idx = s.spawn_tex_idx;
+                             sp.x = std::min(g_room_w - 20.0f, std::max(20.0f, s.x + ((s.spawn_seq % 3) - 1) * 14.0f));
+                             sp.y = std::min((float)SCREEN_H - 18.0f, s.y + 16.0f);
+                             sp.scale = s.scale;
+                             sp.world_space = true;
+                             sp.draggable = true;
+                             sp.tappable = true;
+                             sp.has_gravity = true;
+                             sp.floor_y = std::min((float)SCREEN_H - 16.0f, s.y + 38.0f);
+                             sp.is_food = s.spawn_is_food;
+                             sp.sfx_idx = s.sfx_idx;
+                             sp.z_layer = 14;
+                             sp.bounce_t = 0.30f;
+                             g_sprites.push_back(std::move(sp));
+                         }
+                         break;
+                     }
+                     if (!s.target_scene.empty() && !s.draggable) {
+                         g_pending_scene = s.target_scene;
+                         return;
+                     }
+                     if (s.draggable) {
+                         g_drag_idx = idx;
+                         g_drag_ox = sx - (float)tx;
+                         g_drag_oy = s.y - (float)ty;
+                     }
+                     break;
+                 }
+             }
+             if (g_drag_idx < 0 && g_mode == SceneMode::Room) {
+                 g_pan_active = true;
+                 g_pan_last_x = tx;
+             }
+             // Fallback on Title screen: tapping anywhere on lower half enters hub.blu if no button matched
+             if (g_drag_idx < 0 && g_mode == SceneMode::Menu && ty > 120 && file_exists(g_root_dir + "/hub.blu")) {
+                 play_clip(g_sfx_tap, 220);
+                 g_pending_scene = "hub.blu";
+                 return;
+             }
+         } else if (touch_down) {
+             if (g_drag_idx >= 0 && g_drag_idx < (int)g_sprites.size()) {
+                 SpriteEntity& s = g_sprites[g_drag_idx];
+                 float new_sx = (float)tx + g_drag_ox;
+                 if (s.world_space) {
+                     if (tx < 22) g_cam_x -= 3.0f;
+                     else if (tx > SCREEN_W - 22) g_cam_x += 3.0f;
+                     float prev_x = s.x;
+                     s.x = std::max(16.0f, std::min(g_room_w - 16.0f, new_sx + g_cam_x));
+                     if (std::fabs(s.x - prev_x) > 1.5f) s.flip_x = (s.x < prev_x);
+                 } else {
+                     s.x = new_sx;
+                 }
+                 s.y = std::max(28.0f, std::min((float)SCREEN_H - 12.0f, (float)ty + g_drag_oy));
+                 s.vy = 0.0f;
+             } else if (g_pan_active) {
+                 g_cam_x -= (float)(tx - g_pan_last_x);
+                 g_pan_last_x = tx;
+             }
+         } else if (just_released) {
+             if (g_drag_idx >= 0 && g_drag_idx < (int)g_sprites.size()) {
+                 SpriteEntity& s = g_sprites[g_drag_idx];
+                 int moved = std::abs(tx - g_press_start_x) + std::abs(ty - g_press_start_y);
+                 if (moved < 6 && s.alt_tex_idx >= 0) {
+                     s.alt_state = !s.alt_state;
+                 }
+                 // Feed character if a food item is dropped onto any char_*
+                 bool consumed_food = false;
+                 if (s.is_food) {
+                     for (size_t ci = 0; ci < g_sprites.size(); ++ci) {
+                         if ((int)ci == g_drag_idx) continue;
+                         SpriteEntity& ch = g_sprites[ci];
+                         if (ch.id.rfind("char_", 0) != 0) continue;
+                         float dx = s.x - ch.x;
+                         float dy = s.y - ch.y;
+                         if (dx * dx + dy * dy <= 34.0f * 34.0f) {
+                             ch.bounce_t = 0.45f;
+                             if (ch.alt_tex_idx >= 0) ch.alt_state = true;
+                             play_clip((ch.sfx_idx >= 0) ? ch.sfx_idx : g_sfx_tap, 245);
+                             g_sprites.erase(g_sprites.begin() + g_drag_idx);
+                             consumed_food = true;
+                             break;
+                         }
+                     }
+                 }
+                 // Snap to nearest anchor within radius
+                 if (!consumed_food) {
+                     SpriteEntity& s_ref = g_sprites[g_drag_idx];
+                     for (const AnchorSpot& a : g_anchors) {
+                         float dx = s_ref.x - a.x, dy = s_ref.y - a.y;
+                         if (dx * dx + dy * dy <= a.radius * a.radius) {
+                             s_ref.x = a.x;
+                             s_ref.y = a.y;
+                             s_ref.bounce_t = 0.25f;
+                             play_clip(g_sfx_tap, 190);
+                             break;
+                         }
+                     }
+                 }
+             }
+             g_drag_idx = -1;
+             g_pan_active = false;
+         }
+
+         g_cam_x = std::max(0.0f, std::min(std::max(0.0f, g_room_w - (float)SCREEN_W), g_cam_x));
+
+         // Render Sky + Floor Backdrop
+         for (int y = 0; y < SCREEN_H; ++y) {
+             uint32_t col = (y < g_horizon_y) ? g_sky_col : g_floor_col;
+             std::fill(&g_fb32[y * SCREEN_W], &g_fb32[(y + 1) * SCREEN_W], col);
+         }
+
+         // Update physics/animations & render sorted sprites
+         for (int idx : draw_order) {
+             SpriteEntity& s = g_sprites[idx];
+             if (s.bounce_t > 0.0f) s.bounce_t = std::max(0.0f, s.bounce_t - (1.0f / 60.0f));
+             if (s.has_gravity && idx != g_drag_idx && s.y < s.floor_y) {
+                 s.vy += 0.45f;
+                 s.y = std::min(s.floor_y, s.y + s.vy);
+                 if (s.y >= s.floor_y) s.vy = 0.0f;
+             }
+             int use_tex = (s.alt_state && s.alt_tex_idx >= 0) ? s.alt_tex_idx : s.tex_idx;
+             float sc = entity_effective_scale(s);
+             float sx = s.x - (s.world_space ? g_cam_x : 0.0f);
+             draw_tex_scaled(use_tex, sx, s.y, sc, sc, s.flip_x);
+             if (!s.label.empty() && !s.world_space) {
+                 draw_text_centered((int)sx, (int)s.y + 28, s.label, 0xFFFFFFFFu);
+             }
+         }
+
+         // Render Hub Paginated Cards if present
+         if (g_mode == SceneMode::Hub && !g_hub_cards.empty()) {
+             int total_pages = ((int)g_hub_cards.size() + 5) / 6;
+             draw_text_centered(160, 8, "BLUEY PLAYHOUSE - SELECT ROOM", 0xFFFFFFFFu);
+             int base_idx = g_hub_page * 6;
+             for (int slot = 0; slot < 6; ++slot) {
+                 int cidx = base_idx + slot;
+                 if (cidx >= (int)g_hub_cards.size()) break;
+                 const SpriteEntity& c = g_hub_cards[cidx];
+                 int col = slot % 3, row = slot / 3;
+                 int cx = 66 + col * 94;
+                 int cy = 78 + row * 92;
+                 fill_rect(cx - 41, cy - 37, 82, 74, 0xCC1E3F66u);
+                 fill_rect(cx - 39, cy - 35, 78, 58, 0xFF88CCF9u);
+                 if (c.tex_idx >= 0) {
+                     const TextureRGBA& t = g_textures[c.tex_idx];
+                     float sc = std::min(74.0f / std::max(1, t.w), 54.0f / std::max(1, t.h));
+                     draw_tex_scaled(c.tex_idx, (float)cx, (float)(cy - 6), sc, sc, false);
+                 }
+                 std::string lbl = c.label.substr(0, 12);
+                 draw_text_centered(cx, cy + 26, lbl, 0xFFFFFFFFu);
+             }
+             if (total_pages > 1) {
+                 fill_rect(2, 102, 20, 36, 0xDD2B4C7Eu);
+                 draw_text(9, 117, "<", 0xFFFFFFFFu);
+                 fill_rect(SCREEN_W - 22, 102, 20, 36, 0xDD2B4C7Eu);
+                 draw_text(SCREEN_W - 14, 117, ">", 0xFFFFFFFFu);
+                 char pbuf[32];
+                 std::snprintf(pbuf, sizeof(pbuf), "PAGE %d-%d", g_hub_page + 1, total_pages);
+                 draw_text_centered(160, 226, pbuf, 0xFFFFFFFFu);
+             }
+         }
+
+         // Render Room Overlay HUD (Character Tray Button + Home Button)
+         if (g_mode == SceneMode::Room) {
+             if (!g_roster.empty()) {
+                 fill_rect(4, 4, 48, 20, g_tray_open ? 0xFFF29C4Bu : 0xDD2B4C7Eu);
+                 draw_text_centered(28, 10, "FRIENDS", 0xFFFFFFFFu);
+                 if (g_tray_open) {
+                     fill_rect(0, 26, SCREEN_W, 54, 0xEE1E3A5Fu);
+                     fill_rect(2, 32, 20, 42, 0xFF456B9Eu);
+                     draw_text(9, 50, "<", 0xFFFFFFFFu);
+                     fill_rect(SCREEN_W - 22, 32, 20, 42, 0xFF456B9Eu);
+                     draw_text(SCREEN_W - 14, 50, ">", 0xFFFFFFFFu);
+                     for (int slot = 0; slot < 5; ++slot) {
+                         int ridx = g_tray_scroll + slot;
+                         if (ridx >= (int)g_roster.size()) break;
+                         const RosterCharDef& rc = g_roster[ridx];
+                         int cx = 52 + slot * 54;
+                         fill_rect(cx - 24, 30, 48, 46, 0xFF59B6F0u);
+                         int tidx = get_or_load_texture(rc.png_rel);
+                         if (tidx >= 0) {
+                             const TextureRGBA& t = g_textures[tidx];
+                             float sc = std::min(36.0f / std::max(1, t.w), 32.0f / std::max(1, t.h));
+                             draw_tex_scaled(tidx, (float)cx, 47.0f, sc, sc, false);
+                         }
+                         draw_text_centered(cx, 67, rc.name.substr(0, 7), 0xFFFFFFFFu);
+                     }
+                 }
+             }
+             if (file_exists(g_root_dir + "/hub.blu")) {
+                 if (g_home_tex >= 0) {
+                     const TextureRGBA& t = g_textures[g_home_tex];
+                     float sc = 24.0f / std::max(1, std::max(t.w, t.h));
+                     draw_tex_scaled(g_home_tex, SCREEN_W - 17.0f, 15.0f, sc, sc, false);
+                 } else {
+                     fill_rect(SCREEN_W - 32, 4, 28, 20, 0xFFF29C4Bu);
+                     draw_text_centered(SCREEN_W - 18, 10, "HUB", 0xFFFFFFFFu);
+                 }
+             }
+         }
+     }
+
+     RETRO_API void retro_set_environment(retro_environment_t cb) { environ_cb = cb; }
+     RETRO_API void retro_set_video_refresh(retro_video_refresh_t cb) { video_cb = cb; }
+     RETRO_API void retro_set_audio_sample(retro_audio_sample_t) {}
+     RETRO_API void retro_set_audio_sample_batch(retro_audio_sample_batch_t cb) { audio_batch_cb = cb; }
+     RETRO_API void retro_set_input_poll(retro_input_poll_t cb) { input_poll_cb = cb; }
+     RETRO_API void retro_set_input_state(retro_input_state_t cb) { input_state_cb = cb; }
+     RETRO_API unsigned retro_api_version(void) { return 1; }
+     RETRO_API void retro_set_controller_port_device(unsigned, unsigned) {}
+
+     RETRO_API void retro_init(void) {
+         host_touch_fn = reinterpret_cast<fn_host_get_touch_t>(dlsym(RTLD_DEFAULT, "leap_vr5_host_get_touch"));
+     }
+
+     RETRO_API void retro_deinit(void) {
+         g_bgm.close_file();
+         g_textures.clear();
+         g_clips.clear();
+         g_sprites.clear();
+         g_roster.clear();
+     }
+
+     RETRO_API void retro_get_system_info(retro_system_info* info) {
+         std::memset(info, 0, sizeof(*info));
+         info->library_name = "Bluey LeapsterGS";
+         info->library_version = "1.0-vr5";
+         info->valid_extensions = "blu";
+         info->need_fullpath = true;
+         info->block_extract = false;
+     }
+
+     RETRO_API void retro_get_system_av_info(retro_system_av_info* info) {
+         std::memset(info, 0, sizeof(*info));
+         info->geometry.base_width = SCREEN_W;
+         info->geometry.base_height = SCREEN_H;
+         info->geometry.max_width = SCREEN_W;
+         info->geometry.max_height = SCREEN_H;
+         info->geometry.aspect_ratio = 4.0f / 3.0f;
+         info->timing.fps = 60.0;
+         info->timing.sample_rate = (double)AUDIO_HZ;
+     }
+
+     RETRO_API bool retro_load_game(const retro_game_info* game) {
+         if (!game || !game->path) return false;
+
+         unsigned fmt32 = RETRO_PIXEL_FORMAT_XRGB8888;
+         if (environ_cb && environ_cb(RETRO_ENVIRONMENT_SET_PIXEL_FORMAT, &fmt32)) {
+             g_use_xrgb8888 = true;
+         } else {
+             unsigned fmt16 = RETRO_PIXEL_FORMAT_RGB565;
+             if (environ_cb) environ_cb(RETRO_ENVIRONMENT_SET_PIXEL_FORMAT, &fmt16);
+             g_use_xrgb8888 = false;
+         }
+
+         std::string full_p(game->path);
+         size_t sl = full_p.find_last_of("/\\");
+         std::string fname = (sl == std::string::npos) ? full_p : full_p.substr(sl + 1);
+         g_root_dir = (sl == std::string::npos) ? "." : full_p.substr(0, sl);
+         g_cur_bgm_rel.clear();
+         g_bgm.close_file();
+
+         load_roster_if_present();
+         return load_scene_file(fname);
+     }
+
+     RETRO_API void retro_unload_game(void) {
+         g_bgm.close_file();
+         g_cur_bgm_rel.clear();
+         g_textures.clear();
+         g_clips.clear();
+         g_sprites.clear();
+         g_hub_cards.clear();
+         g_roster.clear();
+     }
+
+     RETRO_API void retro_reset(void) {
+         if (!g_cur_scene_rel.empty()) load_scene_file(g_cur_scene_rel);
+     }
+
+     RETRO_API void retro_run(void) {
+         if (!g_pending_scene.empty()) {
+             std::string next = g_pending_scene;
+             g_pending_scene.clear();
+             load_scene_file(next);
+         }
+
+         if (input_poll_cb) input_poll_cb();
+
+         int tx = 160, ty = 120;
+         bool touch_down = false;
+         poll_stylus(tx, ty, touch_down);
+         bool just_pressed = (touch_down && !g_prev_touch);
+         bool just_released = (!touch_down && g_prev_touch);
+         g_prev_touch = touch_down;
+
+         uint16_t joy_now = poll_joypad_mask();
+         uint16_t joy_pressed = (uint16_t)(joy_now & ~g_prev_joy);
+         g_prev_joy = joy_now;
+
+         if (g_mode == SceneMode::Coloring) {
+             run_coloring_mode(tx, ty, touch_down, just_pressed, joy_pressed);
+         } else {
+             run_hub_or_room_mode(tx, ty, touch_down, just_pressed, just_released, joy_now, joy_pressed);
+         }
+
+         if (video_cb) {
+             if (g_use_xrgb8888) {
+                 video_cb(g_fb32, SCREEN_W, SCREEN_H, SCREEN_W * sizeof(uint32_t));
+             } else {
+                 for (int i = 0; i < SCREEN_W * SCREEN_H; ++i) {
+                     uint32_t p = g_fb32[i];
+                     g_fb16[i] = (uint16_t)((((p >> 19) & 0x1Fu) << 11) | (((p >> 10) & 0x3Fu) << 5) | ((p >> 3) & 0x1Fu));
+                 }
+                 video_cb(g_fb16, SCREEN_W, SCREEN_H, SCREEN_W * sizeof(uint16_t));
+             }
+         }
+
+         // Mix 1 frame of 22050 Hz stereo audio (streaming BGM + polyphonic SFX/VO)
+         std::memset(g_aud_buf, 0, sizeof(g_aud_buf));
+         g_bgm.mix_into(g_aud_buf, SAMPLES_PER_FRAME, 145);
+
+         for (int v = 0; v < MAX_VOICES; ++v) {
+             ActiveVoice& av = g_voices[v];
+             if (!av.active || av.clip_idx < 0 || av.clip_idx >= (int)g_clips.size()) continue;
+             const PcmClip& clip = g_clips[av.clip_idx];
+             for (int i = 0; i < SAMPLES_PER_FRAME; ++i) {
+                 if (av.frame_pos >= clip.samples.size()) {
+                     av.active = false;
+                     break;
+                 }
+                 int32_t s = ((int32_t)clip.samples[av.frame_pos++] * av.volume_q8) >> 8;
+                 int32_t L = (int32_t)g_aud_buf[i * 2 + 0] + s;
+                 int32_t R = (int32_t)g_aud_buf[i * 2 + 1] + s;
+                 g_aud_buf[i * 2 + 0] = (int16_t)std::max(-32768, std::min(32767, L));
+                 g_aud_buf[i * 2 + 1] = (int16_t)std::max(-32768, std::min(32767, R));
+             }
+         }
+
+         if (audio_batch_cb) audio_batch_cb(g_aud_buf, SAMPLES_PER_FRAME);
+     }
+
+     RETRO_API size_t retro_serialize_size(void) { return 0; }
+     RETRO_API bool retro_serialize(void*, size_t) { return false; }
+     RETRO_API bool retro_unserialize(const void*, size_t) { return false; }
+     RETRO_API void retro_cheat_reset(void) {}
+     RETRO_API void retro_cheat_set(unsigned, bool, const char*) {}
+     RETRO_API bool retro_load_game_special(unsigned, const retro_game_info*, size_t) { return false; }
+     RETRO_API unsigned retro_get_region(void) { return 0; }
+     RETRO_API void* retro_get_memory_data(unsigned) { return nullptr; }
+     RETRO_API size_t retro_get_memory_size(unsigned) { return 0; }
+     CPP_EOF
+
+     cat << 'INFO_EOF' > bluey_libretro.info
+     display_name = "Bluey: Let's Play! (LeapsterGS Native)"
+     authors = "Custom LeapsterGS Port"
+     supported_extensions = "blu"
+     corename = "Bluey LeapsterGS"
+     categories = "Game"
+     systemname = "Bluey Native 2D Engine"
+     systemid = "bluey_leapstergs"
+     license = "Custom"
+     permissions = ""
+     display_version = "1.0-vr5"
+     supports_no_game = "false"
+     INFO_EOF
+
+     cat << 'LINK_EOF' > bluey_src/link.T
+     {
+       global:
+         retro_*;
+       local:
+         *;
+     };
+     LINK_EOF
+
+     UBU18_IMG=""
+     for cand in \
+       "public.ecr.aws/ubuntu/ubuntu:18.04" \
+       "public.ecr.aws/docker/library/ubuntu:18.04" \
+       "mirror.gcr.io/library/ubuntu:18.04" \
+       "ubuntu:18.04"; do
+       echo "Trying container image: $cand"
+       if docker pull "$cand"; then
+         UBU18_IMG="$cand"
+         break
+       fi
+     done
+     if [ -z "$UBU18_IMG" ]; then
+       for url in \
+         "https://partner-images.canonical.com/core/bionic/current/ubuntu-bionic-core-cloudimg-amd64-root.tar.gz" \
+         "https://cdimage.ubuntu.com/ubuntu-base/releases/18.04/release/ubuntu-base-18.04.5-base-amd64.tar.gz"; do
+         if curl -fsSL "$url" -o /tmp/ubu18_rootfs.tar.gz && [ -s /tmp/ubu18_rootfs.tar.gz ]; then
+           docker import /tmp/ubu18_rootfs.tar.gz local/ubuntu:18.04
+           rm -f /tmp/ubu18_rootfs.tar.gz
+           UBU18_IMG="local/ubuntu:18.04"
+           break
+         fi
+       done
+     fi
+     test -n "$UBU18_IMG"
+
+     docker run --rm -i -v "$PWD:/work" -w /work "$UBU18_IMG" /bin/bash << 'DOCKER_EOF'
+     set -e -o pipefail
+     export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+     export DEBIAN_FRONTEND=noninteractive
+     apt-get update
+     apt-get install -y --no-install-recommends \
+       ca-certificates python3 \
+       gcc-8-arm-linux-gnueabi g++-8-arm-linux-gnueabi binutils-arm-linux-gnueabi
+
+     cat << 'SHIM_EOF' > /tmp/leap_glibc217_shim.c
+     #define _GNU_SOURCE
+     #include <stddef.h>
+     #include <stdint.h>
+     #include <stdlib.h>
+     #include <pthread.h>
+     extern double pow(double x, double y);
+     extern double exp(double x);
+     extern double log(double x);
+     #define SHIM_SYM __attribute__((weak, visibility("hidden")))
+     SHIM_SYM float powf(float x, float y) { return (float)pow((double)x, (double)y); }
+     SHIM_SYM float expf(float x) { return (float)exp((double)x); }
+     SHIM_SYM float logf(float x) { return (float)log((double)x); }
+     SHIM_SYM float exp2f(float x) { return (float)exp((double)x * 0.69314718055994530942); }
+     SHIM_SYM float log2f(float x) { return (float)(log((double)x) * 1.44269504088896340736); }
+     struct leap_tls_dtor_node { void (*dtor)(void *); void *obj; struct leap_tls_dtor_node *next; };
+     static pthread_key_t g_leap_tls_key;
+     static pthread_once_t g_leap_tls_once = PTHREAD_ONCE_INIT;
+     static void leap_run_tls_dtors(void *head_ptr) {
+       struct leap_tls_dtor_node *n = (struct leap_tls_dtor_node *)head_ptr;
+       while (n) { struct leap_tls_dtor_node *next = n->next; n->dtor(n->obj); free(n); n = next; }
+     }
+     static void leap_init_tls_key(void) { pthread_key_create(&g_leap_tls_key, leap_run_tls_dtors); }
+     SHIM_SYM int __cxa_thread_atexit_impl(void (*dtor)(void *), void *obj, void *dso_symbol) {
+       (void)dso_symbol;
+       pthread_once(&g_leap_tls_once, leap_init_tls_key);
+       struct leap_tls_dtor_node *node = (struct leap_tls_dtor_node *)malloc(sizeof(*node));
+       if (!node) return -1;
+       node->dtor = dtor; node->obj = obj;
+       node->next = (struct leap_tls_dtor_node *)pthread_getspecific(g_leap_tls_key);
+       pthread_setspecific(g_leap_tls_key, node);
+       return 0;
+     }
+     SHIM_EOF
+
+     arm-linux-gnueabi-gcc-8 -std=gnu11 \
+       -mcpu=cortex-a9 -mtune=cortex-a9 -mfpu=vfpv3-d16 -mfloat-abi=softfp -marm \
+       -pthread -fPIC -fvisibility=hidden -O2 -fno-lto -fno-builtin \
+       -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -fno-stack-protector \
+       -c /tmp/leap_glibc217_shim.c -o /tmp/leap_glibc217_shim.o
+
+     arm-linux-gnueabi-g++-8 -std=gnu++17 \
+       -mcpu=cortex-a9 -mtune=cortex-a9 -mfpu=vfpv3-d16 -mfloat-abi=softfp -marm \
+       -pthread -fPIC -fvisibility=hidden -fvisibility-inlines-hidden -fno-semantic-interposition \
+       -U__ARM_NEON -U__ARM_NEON__ -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 \
+       -fno-stack-protector -fno-math-errno -fno-trapping-math -ffunction-sections -fdata-sections \
+       -O3 -DNDEBUG -I/work/bluey_src \
+       -c /work/bluey_src/bluey_libretro.cpp -o /tmp/bluey_libretro.o 2>&1 | tee /work/build_bluey.log
+
+     arm-linux-gnueabi-g++-8 \
+       -mcpu=cortex-a9 -mtune=cortex-a9 -mfpu=vfpv3-d16 -mfloat-abi=softfp -marm \
+       -U__ARM_NEON -U__ARM_NEON__ \
+       -pthread -fPIC -fvisibility=hidden -O3 -shared -Wl,--gc-sections \
+       -o /work/bluey_libretro.so \
+       /tmp/bluey_libretro.o /tmp/leap_glibc217_shim.o \
+       -Wl,--version-script=/work/bluey_src/link.T \
+       -Wl,--no-undefined -Wl,-Bsymbolic -Wl,-Bsymbolic-functions \
+       -static-libstdc++ -static-libgcc -lpthread -lm -ldl 2>&1 | tee -a /work/build_bluey.log
+
+     {
+       echo "=== BLUEY LEAPSTERGS BINARY AUDIT ==="
+       arm-linux-gnueabi-readelf -A /work/bluey_libretro.so
+       echo "--- DT_NEEDED shared libraries: ---"
+       arm-linux-gnueabi-readelf -d /work/bluey_libretro.so | grep -E "NEEDED|RPATH|RUNPATH" || true
+       echo "--- ELF Section & BSS Footprint: ---"
+       arm-linux-gnueabi-size -A /work/bluey_libretro.so
+       python3 - << 'AUDIT_PY'
+     import re, subprocess, sys
+     p = subprocess.Popen(["arm-linux-gnueabi-objdump", "-d", "/work/bluey_libretro.so"], stdout=subprocess.PIPE)
+     neon_re = re.compile(r"\b(vld[1-4]|vst[1-4]|vqadd|vqsub|vqdmul|vpadd|vmax\.|vmin\.|vcgt\.|vceq\.|vshl\.|vshr\.|vmul\.i|vadd\.i|vsub\.i)\b")
+     d16_re  = re.compile(r"\bd(1[6-9]|2[0-9]|3[01])\b")
+     fn_re   = re.compile(r"^[0-9a-fA-F]+\s+<([^>]+)>:")
+     cur_fn, neon_hits, d16_real = "<unknown>", [], []
+     for raw_line in p.stdout:
+         line = raw_line.decode("utf-8", "replace")
+         m = fn_re.match(line)
+         if m: cur_fn = m.group(1); continue
+         if neon_re.search(line) and len(neon_hits) < 20: neon_hits.append(f"[{cur_fn}] {line.strip()}")
+         if d16_re.search(line) and "unwind" not in cur_fn.lower() and len(d16_real) < 20:
+             d16_real.append(f"[{cur_fn}] {line.strip()}")
+     p.wait()
+     if neon_hits: print("FATAL: NEON instructions detected:\n" + "\n".join(neon_hits)); sys.exit(1)
+     print("PASS: Zero NEON SIMD instructions!")
+     if d16_real: print("FATAL: d16-d31 VFP registers detected:\n" + "\n".join(d16_real)); sys.exit(1)
+     print("PASS: 100% VFPv3-D16 clean!")
+     AUDIT_PY
+       HI_GLIBC=$(arm-linux-gnueabi-objdump -T /work/bluey_libretro.so | grep -E "GLIBC_2\.(1[89]|[2-9][0-9])" || true)
+       if [ -n "$HI_GLIBC" ]; then echo "FATAL: Newer GLIBC symbols:"; echo "$HI_GLIBC"; exit 1; fi
+       echo "PASS: 100% GLIBC 2.17 compatible!"
+       arm-linux-gnueabi-nm -D --defined-only /work/bluey_libretro.so
+       arm-linux-gnueabi-nm -D --defined-only /work/bluey_libretro.so | grep -q " T retro_run"
+       arm-linux-gnueabi-strip --strip-unneeded /work/bluey_libretro.so
+       ls -lh /work/bluey_libretro.so /work/bluey_libretro.info
+     } > /work/bluey_build_audit.txt
+     cat /work/bluey_build_audit.txt
+     DOCKER_EOF
+  - name: Upload Bluey LeapsterGS Core + Info + Audit Report
+    if: always()
+    uses: actions/upload-artifact@v4
+    with:
+      name: bluey_libretro_leapstergs_vr5_v1
+      path: |
+        bluey_libretro.so
+        bluey_libretro.info
+        bluey_build_audit.txt
+        build_bluey.log
