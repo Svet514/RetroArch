@@ -22,7 +22,7 @@ jobs:
      curl -fsSL https://raw.githubusercontent.com/nothings/stb/f75e8d1cad7d90d72ef7a4661f1b994ef78b4e31/stb_image.h -o bluey_src/stb_image.h
 
      cat << 'CPP_EOF' > bluey_src/bluey_libretro.cpp
-     // bluey_libretro.cpp (v4.0-vr5 — Official Gameplay, Layering, Water/Wet/Trampoline, Dual-Hand & Native UI Edition)
+     // bluey_libretro.cpp (v4.1-vr5 — Hardware Touch, Audio Foley Filter, Shovel/Rake/WateringCan, Swing & Splash Card Polish)
      // Native C++17 Libretro Core for "Bluey: Let's Play!" on LeapsterGS (LF2000 Cortex-A9 VFPv3-D16, non-NEON)
      // V3 Complete Data-Driven Entity-Component, Tag, Anchor, Signal, Recipe, Pose & Mini-Game Runtime:
      // - VR5 Cold-Boot GL OOM Safe: Defaults to RGB565 scanout (zero GLES2 BGRA8888 conversion alloc spike in init_video)
@@ -539,8 +539,11 @@ jobs:
          // V3.1 Stage 2.7/2.8 Multi-Take Foley Pools, Wearables, Cargo & Show Toy States
          std::vector<std::string> foley_pool_rels;
          int last_foley_idx = -1;
+         std::vector<std::string> drop_foley_pool_rels;
+         int last_drop_foley_idx = -1;
          std::vector<std::string> spawn_foley_pool_rels;
          int last_spawn_foley_idx = -1;
+         bool blu_fixed_static = false;
 
          int wear_slot = 0;              // 0=none, 1=head/glasses/crown/mask, 2=torso/backpack/wings/apron/floatie
          bool wear_is_face = false;      // true for glasses/sunnies/goggles/mask (eye level vs top-of-head)
@@ -663,6 +666,7 @@ jobs:
      static uint32_t g_rng_state = 0xB10E731Du;
 
      static float g_room_w = 640.0f;
+     static float g_room_char_scale = 0.68f;
      static float g_cam_x = 0.0f;
      static uint32_t g_sky_col = 0xFF88CCF9u;
      static uint32_t g_floor_col = 0xFF7EC57Du;
@@ -864,10 +868,13 @@ jobs:
      static void classify_entity_item_families(SpriteEntity& s) {
          if (s.id.rfind("char_", 0) == 0 || s.z_layer == 0) return;
 
-         const bool is_fixture = (s.spawn_tex_idx >= 0 || !s.target_scene.empty() ||
+         const bool is_fixture = (s.blu_fixed_static || s.is_hanging_fruit || s.spawn_tex_idx >= 0 || !s.target_scene.empty() ||
                                   entity_matches_kw(s, {"table", "chair", "couch", "sofa", "shelf", "fridge", "oven",
-                                                        "stove", "cabinet", "bed_", "bathtub", "toilet", "sink",
-                                                        "window", "door", "wall", "tree", "stand", "rack", "mannequin"}));
+                                                        "stove", "cabinet", "bed_", "bingobed", "blueybed", "bathtub", "kiddiepool",
+                                                        "trampoline", "swing", "hose", "tapwater", "faucet", "shower", "stump",
+                                                        "pileofdirt", "dirtpile", "pileofleaves", "fairyring", "sandpit", "planter",
+                                                        "dupbasket", "lantern", "mobile", "longdog", "toilet", "sink",
+                                                        "window", "door", "wall", "tree", "stand", "rack", "mannequin", "shed"}));
          if (!is_fixture) {
              if (entity_matches_kw(s, {"glasses", "sunnies", "goggle", "spectacle", "eyepatch", "visor_eye"})) {
                  s.wear_slot = 1;
@@ -914,6 +921,18 @@ jobs:
              !is_fixture && s.spawn_tex_idx < 0) {
              s.has_cookable = true;
              add_unique_tag(s.tags, "cookable");
+         }
+
+         if (!s.draggable && entity_matches_kw(s, {"malcom", "bluebird", "magpie", "seagull", "fruitbat", "butterfly", "monarch", "bee_"})) {
+             bool has_fly = false;
+             for (const auto& mg : s.minigames) if (mg.kind == "tap_fly") has_fly = true;
+             if (!has_fly) {
+                 MinigameBehaviour mg;
+                 mg.kind = "tap_fly";
+                 mg.p1 = "1";
+                 s.minigames.push_back(std::move(mg));
+                 s.tappable = true;
+             }
          }
 
          if (!is_fixture && s.spawn_tex_idx < 0 && s.switch_rels.empty() && s.alt_tex_idx < 0 && s.signal_taps.empty()) {
@@ -1402,6 +1421,21 @@ jobs:
          play_clip((s.sfx_idx >= 0) ? s.sfx_idx : g_sfx_tap, vol_q8, false);
      }
 
+     static void play_entity_drop_foley(SpriteEntity& s, int vol_q8 = 225) {
+         if (!s.drop_foley_pool_rels.empty()) {
+             int didx = pick_pool_clip_idx(s.drop_foley_pool_rels, s.last_drop_foley_idx);
+             if (didx >= 0) {
+                 play_clip(didx, vol_q8, false);
+                 return;
+             }
+         }
+         if (s.alt_sfx_idx >= 0) {
+             play_clip(s.alt_sfx_idx, vol_q8, false);
+             return;
+         }
+         play_clip(g_sfx_tap, 185, false);
+     }
+
      static inline uint32_t apply_rgb_tint(uint32_t sp, uint32_t tint_rgb) {
          if (tint_rgb == 0xFFFFFFu || sp == 0u) return sp;
          uint32_t tr = (tint_rgb >> 16) & 0xFFu;
@@ -1618,13 +1652,13 @@ jobs:
                  if (s.eat_tex_idx < 0) s.eat_tex_idx = get_or_load_texture(s.eat_rel);
                  if (s.eat_tex_idx >= 0) return s.eat_tex_idx;
              }
-             if ((!s.held_child_uid.empty() || !s.held_left_uid.empty()) && !s.hold_rel.empty() && s.hold_rel != "-") {
-                 if (s.hold_tex_idx < 0) s.hold_tex_idx = get_or_load_texture(s.hold_rel);
-                 if (s.hold_tex_idx >= 0) return s.hold_tex_idx;
-             }
              if (s.is_sitting && !s.tramp_jumping && !s.sit_rel.empty() && s.sit_rel != "-") {
                  if (s.sit_tex_idx < 0) s.sit_tex_idx = get_or_load_texture(s.sit_rel);
                  if (s.sit_tex_idx >= 0) return s.sit_tex_idx;
+             }
+             if ((!s.held_child_uid.empty() || !s.held_left_uid.empty()) && !s.hold_rel.empty() && s.hold_rel != "-") {
+                 if (s.hold_tex_idx < 0) s.hold_tex_idx = get_or_load_texture(s.hold_rel);
+                 if (s.hold_tex_idx >= 0) return s.hold_tex_idx;
              }
              if (s.tramp_jumping && std::sin(s.tramp_phase) > 0.55f && s.alt_tex_idx >= 0) {
                  return s.alt_tex_idx;
@@ -1716,6 +1750,12 @@ jobs:
      static bool anchor_accepts_entity(const ParentAnchorDef& a, const SpriteEntity& s) {
          bool is_char = (s.id.rfind("char_", 0) == 0);
          if (a.is_hand_anchor && is_char) return false;
+         if (is_char && a.owner_uid != "world") {
+             int oidx = find_entity_idx(a.owner_uid);
+             if (oidx >= 0 && entity_matches_kw(g_sprites[oidx], {"swing", "sensoryswing", "trampoline", "kiddiepool", "bathtub", "kidcar", "wagon", "bed", "chair", "couch", "sofa", "bench", "hammock"})) {
+                 return true;
+             }
+         }
          for (const auto& rt : a.refuse_tags) {
              if (has_tag(s.tags, rt) || (is_char && rt == "character")) return false;
          }
@@ -2093,11 +2133,12 @@ jobs:
 
          g_cam_x = 0.0f;
          g_room_w = 640.0f;
+         g_room_char_scale = 0.68f;
          g_sky_col = 0xFF88CCF9u;
          g_floor_col = 0xFF7EC57Du;
          g_horizon_y = 175;
          g_home_tex = g_has_home_png ? get_or_load_texture("tex/ui/home_btn.png") : -1;
-         g_play_btn_tex = file_exists(g_root_dir + "/tex/ui/play_btn.png") ? get_or_load_texture("tex/ui/play_btn.png") : -1;
+         g_play_btn_tex = -1; // Always draw clean vector circular Play button instead of legacy Stage-1 text banner!
          g_char_btn_tex = file_exists(g_root_dir + "/tex/ui/char_btn.png") ? get_or_load_texture("tex/ui/char_btn.png") : -1;
          g_sfx_tap = get_or_load_wav("audio/sfx_tap.wav");
          g_sfx_paint = get_or_load_wav("audio/sfx_paint.wav");
@@ -2166,6 +2207,7 @@ jobs:
                  std::string tok;
                  while (ss >> tok) {
                      for (const auto& p : split_csv_paths_preserve_case(tok)) {
+                         if (to_lower_ascii(p).find(".wav") == std::string::npos) continue;
                          if (std::find(g_idle_vo_pool.begin(), g_idle_vo_pool.end(), p) == g_idle_vo_pool.end())
                              g_idle_vo_pool.push_back(p);
                      }
@@ -2290,6 +2332,7 @@ jobs:
                  std::string cslug = (low_cid.rfind("char_", 0) == 0) ? low_cid.substr(5) : low_cid;
                  s.id = "char_" + cslug;
                  if (!(ss >> s.scale) || s.scale <= 0.0f) s.scale = 1.0f;
+                 g_room_char_scale = s.scale;
                  if (ss >> sfx_rel) {
                      if (!is_vo_rel_path(sfx_rel)) s.sfx_idx = get_or_load_wav(sfx_rel);
                  }
@@ -2316,7 +2359,7 @@ jobs:
                  int dr = 1, tp = 1, food_flag = 0;
                  ss >> s.id >> rel >> s.x >> s.y;
                  if (!(ss >> s.scale) || s.scale <= 0.0f) s.scale = 1.0f;
-                 if (ss >> dr) s.draggable = (dr != 0); else s.draggable = true;
+                 if (ss >> dr) { s.draggable = (dr != 0); s.blu_fixed_static = (dr == 0); } else s.draggable = true;
                  if (ss >> tp) s.tappable = (tp != 0);  else s.tappable = true;
                  if (ss >> sfx_rel) s.sfx_idx = get_or_load_wav(sfx_rel);
                  if (ss >> alt_rel) s.alt_tex_idx = get_or_load_texture(alt_rel);
@@ -2383,10 +2426,15 @@ jobs:
                  ss >> uid;
                  int idx = find_entity_idx(uid);
                  if (idx >= 0) {
+                     bool is_drop_bucket = false;
                      while (ss >> tok) {
+                         std::string tlow = to_lower_ascii(tok);
+                         if (tlow == "drop" || tlow == "anchor" || tlow == "off" || tlow == "close") { is_drop_bucket = true; continue; }
+                         if (tlow == "tap" || tlow == "grab" || tlow == "on" || tlow == "open") { is_drop_bucket = false; continue; }
                          for (const auto& p : split_csv_paths_preserve_case(tok)) {
-                             if (std::find(g_sprites[idx].foley_pool_rels.begin(), g_sprites[idx].foley_pool_rels.end(), p) == g_sprites[idx].foley_pool_rels.end())
-                                 g_sprites[idx].foley_pool_rels.push_back(p);
+                             if (to_lower_ascii(p).find(".wav") == std::string::npos) continue;
+                             auto& dst_vec = is_drop_bucket ? g_sprites[idx].drop_foley_pool_rels : g_sprites[idx].foley_pool_rels;
+                             if (std::find(dst_vec.begin(), dst_vec.end(), p) == dst_vec.end()) dst_vec.push_back(p);
                          }
                      }
                  }
@@ -2397,6 +2445,7 @@ jobs:
                  if (idx >= 0) {
                      while (ss >> tok) {
                          for (const auto& p : split_csv_paths_preserve_case(tok)) {
+                             if (to_lower_ascii(p).find(".wav") == std::string::npos) continue;
                              if (std::find(g_sprites[idx].spawn_foley_pool_rels.begin(), g_sprites[idx].spawn_foley_pool_rels.end(), p) == g_sprites[idx].spawn_foley_pool_rels.end())
                                  g_sprites[idx].spawn_foley_pool_rels.push_back(p);
                          }
@@ -2841,7 +2890,7 @@ jobs:
          s.x = (spawn_wx >= 0.0f) ? spawn_wx : (g_cam_x + SCREEN_W * 0.5f);
          s.y = spawn_wy;
          s.home_x = s.x; s.home_y = s.y;
-         s.scale = rc.default_scale;
+         s.scale = rc.default_scale * (g_room_char_scale / 0.68f);
          s.world_space = true;
          s.draggable = true;
          s.tappable = true;
@@ -3646,6 +3695,39 @@ jobs:
                      return false;
                  }
 
+                 // 5b2. Shovel / Spade / Trowel -> Dirt Mound (Digs & Plants!) and Rake / Broom -> Leaf Pile!
+                 if (entity_matches_kw(s, {"shovel", "spade", "trowel"}) &&
+                     (tgt.has_growable || entity_matches_kw(tgt, {"pileofdirt", "dirtpile", "sandpit"}))) {
+                     emit_puff_burst(tgt.x, tgt.y - 4.0f, 10);
+                     tgt.bounce_t = 0.42f;
+                     s.bounce_t = 0.30f;
+                     play_entity_drop_foley(s, 235);
+                     if (tgt.has_growable) {
+                         if (tgt.grow_stage == 0) {
+                             tgt.grow_stage = 1;
+                             int st = get_or_load_texture(tgt.sprout_rel);
+                             if (st >= 0) tgt.tex_idx = st;
+                         } else if (tgt.grow_stage == 3) {
+                             execute_entity_tap_behaviours((int)ti);
+                         } else {
+                             tgt.grow_stage = 3;
+                             int gt = get_or_load_texture(tgt.grown_rel);
+                             if (gt >= 0) tgt.tex_idx = gt;
+                         }
+                     }
+                     return false;
+                 }
+                 if (entity_matches_kw(s, {"rake", "broom"}) && entity_matches_kw(tgt, {"pileofleaves", "leaves"})) {
+                     for (int li = 0; li < 8; ++li) {
+                         float vx = (float)((int)(next_rand_u32() % 30u) - 15) * 0.14f;
+                         float vy = -1.2f - (float)(next_rand_u32() % 12u) * 0.10f;
+                         spawn_vfx_particle(0, tgt.x, tgt.y - 4.0f, vx, vy, 0.55f, (li & 1) ? 0xFF8BC34Au : 0xFFFFB74Du);
+                     }
+                     tgt.bounce_t = 0.45f;
+                     play_entity_drop_foley(s, 230);
+                     return false;
+                 }
+
                  // 5c. Water Filler OR Filled Vessel -> Planted Growable
                  if (s_is_water_source && tgt.has_growable && tgt.grow_stage < 3) {
                      tgt.grow_stage = 2;
@@ -3879,7 +3961,7 @@ jobs:
              if (!anchor_world_pos(pa, ax, ay)) continue;
              float dx = s.x - ax, dy = s.y - ay;
              float d2 = dx * dx + dy * dy;
-             float r = pa.radius + (pa.is_hand_anchor ? 12.0f : 16.0f);
+             float r = pa.radius + (pa.is_hand_anchor ? 12.0f : 22.0f);
              if (d2 <= r * r && d2 < best_d2) {
                  best_d2 = d2;
                  best_ai = (int)ai;
@@ -3921,6 +4003,9 @@ jobs:
                          play_entity_foley(ow, 240, false);
                      } else {
                          s.is_sitting = true;
+                         if (entity_matches_kw(ow, {"swing", "sensoryswing"})) {
+                             for (auto& mg : ow.minigames) if (mg.kind == "swing") mg.timer_f = 6.0f;
+                         }
                          play_char_action_sfx(s, "sit", 230);
                      }
                  } else if ((pa.hide_flags & 9) != 0) {
@@ -3947,6 +4032,8 @@ jobs:
              if (!is_char) play_clip(g_sfx_tap, 195);
          } else if (is_char) {
              play_char_action_sfx(s, "down", 220);
+         } else {
+             play_entity_drop_foley(s, 215);
          }
          if (!s.gate_door_uid.empty() && std::hypot(s.x - s.home_x, s.y - s.home_y) > 26.0f) {
              s.gate_freed = true;
@@ -3993,6 +4080,25 @@ jobs:
                                  spawn_vfx_particle(0, ds.x + dir_sign * 10.0f, ds.y + 4.0f, dir_sign * 0.9f, 1.4f, 0.35f, infer_liquid_color(ds));
                              }
                              break;
+                         }
+                     }
+                 }
+                 bool is_wcan = entity_matches_kw(ds, {"wateringcan"});
+                 if (is_wcan && !near_pour_tgt) {
+                     dir_sign = ds.flip_x ? -1.0f : 1.0f;
+                     near_pour_tgt = true;
+                     if ((g_frame_tick % 3u) == 0u) {
+                         spawn_vfx_particle(0, ds.x + dir_sign * 14.0f, ds.y + 4.0f, dir_sign * 1.3f, 1.5f, 0.42f, 0xFF56D8FFu);
+                     }
+                     if ((g_frame_tick % 12u) == 0u) {
+                         for (auto& pl : g_sprites) {
+                             if (!pl.visible || &pl == &ds) continue;
+                             if (pl.has_growable && pl.grow_stage < 3 &&
+                                 std::fabs(pl.x - (ds.x + dir_sign * 20.0f)) <= 36.0f && std::fabs(pl.y - (ds.y + 24.0f)) <= 44.0f) {
+                                 pl.grow_stage = 2;
+                                 pl.grow_timer = 1.4f;
+                                 pl.bounce_t = 0.32f;
+                             }
                          }
                      }
                  }
@@ -4683,7 +4789,7 @@ jobs:
              }
 
              if (g_mode == SceneMode::Room) {
-                 if (tx >= SCREEN_W - 36 && ty <= 34 && g_has_hub_blu) {
+                 if (tx >= SCREEN_W - 52 && ty <= 48 && g_has_hub_blu) {
                      play_clip(g_sfx_tap, 220);
                      g_pending_scene = "hub.blu";
                      return;
@@ -4750,8 +4856,33 @@ jobs:
                  }
              }
 
+             g_idle_vo_cooldown = std::max(g_idle_vo_cooldown, 2100); // 35s quiet window after any player touch!
+
+             // Small-prop priority: if a small holdable item (cup, pitcher, food, ball, tool) is directly under the stylus,
+             // don't let an overlapping standing character or large wagon steal the touch!
+             int preferred_small_idx = -1;
+             float best_small_d2 = 1e9f;
              for (int oi = (int)draw_order.size() - 1; oi >= 0; --oi) {
-                 int idx = draw_order[oi];
+                 int c_idx = draw_order[oi];
+                 SpriteEntity& cs = g_sprites[c_idx];
+                 if (!cs.draggable || cs.id.rfind("char_", 0) == 0 || is_vehicle_entity(cs)) continue;
+                 int ut = resolve_active_entity_texture(cs);
+                 if (ut < 0 || ut >= (int)g_textures.size()) continue;
+                 float csc = entity_effective_scale(cs);
+                 float dw = g_textures[ut].w() * csc, dh = g_textures[ut].h() * csc;
+                 if (dw > 56.0f || dh > 56.0f) continue;
+                 float csx = (cs.x + cs.tilt_offset_x) - (cs.world_space ? g_cam_x : 0.0f);
+                 float csy = cs.y + cs.anim_offset_y;
+                 float chw = std::max(13.0f, dw * 0.5f), chh = std::max(13.0f, dh * 0.5f);
+                 if (tx >= csx - chw && tx <= csx + chw && ty >= csy - chh && ty <= csy + chh) {
+                     float d2 = (tx - csx) * (tx - csx) + (ty - csy) * (ty - csy);
+                     if (d2 < best_small_d2) { best_small_d2 = d2; preferred_small_idx = c_idx; }
+                 }
+             }
+
+             for (int oi = (int)draw_order.size() - 1; oi >= 0; --oi) {
+                 int idx = (preferred_small_idx >= 0) ? preferred_small_idx : draw_order[oi];
+                 if (preferred_small_idx >= 0) preferred_small_idx = -2;
                  SpriteEntity& s = g_sprites[idx];
                  if (!s.draggable && !s.tappable && s.target_scene.empty()) continue;
                  int use_tex = resolve_active_entity_texture(s);
@@ -4845,6 +4976,7 @@ jobs:
                  g_pan_last_x = tx;
              }
          } else if (touch_down) {
+             g_idle_vo_cooldown = std::max(g_idle_vo_cooldown, 2100);
              if (g_tray_drag_ridx >= 0 && g_tray_drag_ridx < (int)g_roster.size() && ty < 158) {
                  int cidx = spawn_or_toggle_roster_char(g_roster[g_tray_drag_ridx], g_cam_x + (float)tx, (float)ty, false);
                  g_tray_drag_ridx = -1;
@@ -5094,16 +5226,16 @@ jobs:
 
          if (g_mode == SceneMode::Room) {
              if (g_has_hub_blu) {
-                 fill_circle(SCREEN_W - 18, 17, 13, 0x38000000u);
-                 fill_circle(SCREEN_W - 18, 16, 13, 0xFFFFFFFFu);
-                 fill_circle(SCREEN_W - 18, 16, 11, 0xFF59B6F0u);
+                 fill_circle(SCREEN_W - 22, 21, 15, 0x38000000u);
+                 fill_circle(SCREEN_W - 22, 20, 15, 0xFFFFFFFFu);
+                 fill_circle(SCREEN_W - 22, 20, 13, 0xFF59B6F0u);
                  if (g_home_tex >= 0 && g_home_tex < (int)g_textures.size()) {
                      const TextureRGBA& t = g_textures[g_home_tex];
-                     float sc = 18.0f / std::max(1, std::max(t.w(), t.h()));
-                     draw_tex_scaled(g_home_tex, SCREEN_W - 18.0f, 16.0f, sc, sc, false);
+                     float sc = 20.0f / std::max(1, std::max(t.w(), t.h()));
+                     draw_tex_scaled(g_home_tex, SCREEN_W - 22.0f, 20.0f, sc, sc, false);
                  } else {
-                     for (int dy = 0; dy < 6; ++dy) fill_rect(SCREEN_W - 18 - dy, 10 + dy, dy * 2 + 1, 1, 0xFFFFFFFFu);
-                     fill_rect(SCREEN_W - 22, 16, 9, 6, 0xFFFFFFFFu);
+                     for (int dy = 0; dy < 7; ++dy) fill_rect(SCREEN_W - 22 - dy, 13 + dy, dy * 2 + 1, 1, 0xFFFFFFFFu);
+                     fill_rect(SCREEN_W - 27, 20, 11, 7, 0xFFFFFFFFu);
                  }
              }
 
@@ -5174,17 +5306,22 @@ jobs:
              }
 
              if (g_intro_card_timer > 0.0f) {
-                 uint32_t bg_a = (g_intro_card_timer < 0.35f) ? (uint32_t)(g_intro_card_timer / 0.35f * 238.0f) : 238u;
-                 fill_rect(0, 0, SCREEN_W, SCREEN_H, (bg_a << 24) | 0x76C4F7u);
+                 uint32_t bg_a = (g_intro_card_timer < 0.35f) ? (uint32_t)(g_intro_card_timer / 0.35f * 252.0f) : 252u;
+                 fill_rect(0, 0, SCREEN_W, SCREEN_H, (bg_a << 24) | 0x7CC8F8u);
                  if (g_intro_card_timer >= 0.15f) {
-                     fill_rounded_rect(56, 32, 208, 176, 20, 0xFFFFFFFFu);
-                     fill_rounded_rect(60, 36, 200, 168, 17, 0xFF88D0FAu);
-                     draw_text_centered(160, 52, "THIS EPISODE IS CALLED", 0xFFFFFFFFu);
+                     draw_text_centered(160, 34, "THIS EPISODE OF BLUEY", 0xFFFFFFFFu);
+                     draw_text_centered(160, 48, "IS CALLED", 0xFFFFFFFFu);
                      draw_text_centered(160, 68, g_room_display_title, 0xFFFFF176u);
                      if (g_room_card_tex >= 0 && g_room_card_tex < (int)g_textures.size()) {
                          const TextureRGBA& ct = g_textures[g_room_card_tex];
-                         float sc = std::min(126.0f / std::max(1, ct.w()), 96.0f / std::max(1, ct.h()));
-                         draw_tex_scaled(g_room_card_tex, 160.0f, 140.0f, sc, sc, false);
+                         if (ct.is_opaque) {
+                             fill_rounded_rect(90, 92, 140, 108, 16, 0xFFFFFFFFu);
+                             float sc = std::min(128.0f / std::max(1, ct.w()), 96.0f / std::max(1, ct.h()));
+                             draw_tex_scaled(g_room_card_tex, 160.0f, 146.0f, sc, sc, false);
+                         } else {
+                             float sc = std::min(118.0f / std::max(1, ct.w()), 112.0f / std::max(1, ct.h()));
+                             draw_tex_scaled(g_room_card_tex, 160.0f, 150.0f, sc, sc, false);
+                         }
                      }
                  }
              }
@@ -5269,7 +5406,7 @@ jobs:
      RETRO_API void retro_get_system_info(retro_system_info* info) {
          std::memset(info, 0, sizeof(*info));
          info->library_name = "Bluey LeapsterGS";
-         info->library_version = "4.0-vr5";
+         info->library_version = "4.1-vr5";
          info->valid_extensions = "blu";
          info->need_fullpath = true;
          info->block_extract = false;
@@ -5464,7 +5601,7 @@ jobs:
      systemid = "bluey_leapstergs"
      license = "Custom"
      permissions = ""
-     display_version = "4.0-vr5"
+     display_version = "4.1-vr5"
      supports_no_game = "false"
      INFO_EOF
 
@@ -5615,7 +5752,7 @@ jobs:
     if: always()
     uses: actions/upload-artifact@v4
     with:
-      name: bluey_libretro_leapstergs_vr5_v4_0
+      name: bluey_libretro_leapstergs_vr5_v4_1
       path: |
         bluey_libretro.so
         bluey_libretro.info
