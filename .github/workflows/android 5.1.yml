@@ -22,7 +22,7 @@ jobs:
      curl -fsSL https://raw.githubusercontent.com/nothings/stb/f75e8d1cad7d90d72ef7a4661f1b994ef78b4e31/stb_image.h -o bluey_src/stb_image.h
 
      cat << 'CPP_EOF' > bluey_src/bluey_libretro.cpp
-     // bluey_libretro.cpp (v4.1-vr5 — Hardware Touch, Audio Foley Filter, Shovel/Rake/WateringCan, Swing & Splash Card Polish)
+     // bluey_libretro.cpp (v5.0-vr5 — Exact Seat/Floor Anchors, Chomping/Eating Priority, Vehicle Riders, Pendulum Swings, Pizza Oven & Top-Left HUD)
      // Native C++17 Libretro Core for "Bluey: Let's Play!" on LeapsterGS (LF2000 Cortex-A9 VFPv3-D16, non-NEON)
      // V3 Complete Data-Driven Entity-Component, Tag, Anchor, Signal, Recipe, Pose & Mini-Game Runtime:
      // - VR5 Cold-Boot GL OOM Safe: Defaults to RGB565 scanout (zero GLES2 BGRA8888 conversion alloc spike in init_video)
@@ -909,7 +909,7 @@ jobs:
              add_unique_tag(s.tags, "water");
          }
          if (entity_matches_kw(s, {"bread", "toast", "egg", "omelette", "sausage", "meat", "burger", "patty",
-                                   "pancake", "waffle", "bacon", "steak", "pizza", "pie", "cake", "cookie",
+                                   "pancake", "waffle", "bacon", "steak", "pizza", "pizzadough", "dough", "pie", "cake", "cookie",
                                    "fruit", "apple", "banana", "berry", "mango", "orange", "carrot", "corn",
                                    "broccoli", "tomato", "cheese", "sandwich", "icecream", "popsicle", "muffin_food",
                                    "cupcake", "donut", "lolly", "candy", "biscuit", "cereal", "pasta", "noodle", "sushi"}) &&
@@ -917,7 +917,7 @@ jobs:
              s.is_food = true;
              add_unique_tag(s.tags, "food");
          }
-         if (entity_matches_kw(s, {"bread", "egg", "sausage", "meat", "patty", "bacon", "steak", "waffle", "pancake", "pizza", "omelette"}) &&
+         if (entity_matches_kw(s, {"bread", "egg", "sausage", "meat", "patty", "bacon", "steak", "waffle", "pancake", "pizza", "pizzadough", "dough", "omelette"}) &&
              !is_fixture && s.spawn_tex_idx < 0) {
              s.has_cookable = true;
              add_unique_tag(s.tags, "cookable");
@@ -1461,10 +1461,14 @@ jobs:
          }
      }
 
-     static void draw_tex_rotated(int tex_idx, float cx, float cy, float sc, bool flip_x, uint32_t tint_rgb, float deg) {
+     static void draw_tex_rotated(int tex_idx, float cx, float cy, float sc, bool flip_x, uint32_t tint_rgb, float deg, float clip_bottom_frac = 0.0f) {
          if (tex_idx < 0 || tex_idx >= (int)g_textures.size()) return;
          const MipLevel& m = g_textures[tex_idx].mips[0];
          if (m.w <= 0 || m.h <= 0 || m.px.empty()) return;
+         int max_iy = m.h;
+         if (clip_bottom_frac > 0.01f) {
+             max_iy = std::max(1, (int)std::lround((float)m.h * (1.0f - std::min(0.75f, clip_bottom_frac))));
+         }
          float rad = deg * (3.14159265f / 180.0f);
          float cs = std::cos(rad), sn = std::sin(rad);
          float hw = 0.5f * m.w * sc, hh = 0.5f * m.h * sc;
@@ -1480,7 +1484,7 @@ jobs:
                  float lx = (dx * cs + dy * sn) * inv_sc + 0.5f * m.w;
                  float ly = (-dx * sn + dy * cs) * inv_sc + 0.5f * m.h;
                  int ix = (int)std::floor(lx), iy = (int)std::floor(ly);
-                 if ((unsigned)ix < (unsigned)m.w && (unsigned)iy < (unsigned)m.h) {
+                 if ((unsigned)ix < (unsigned)m.w && iy >= 0 && iy < max_iy) {
                      int sx_i = flip_x ? (m.w - 1 - ix) : ix;
                      uint32_t sp = m.px[(size_t)iy * (size_t)m.w + (size_t)sx_i];
                      if (sp >> 24) blend_premul_pixel(drow[x], apply_rgb_tint(sp, tint_rgb));
@@ -1491,7 +1495,7 @@ jobs:
 
      static void draw_tex_scaled(int tex_idx, float cx, float cy, float sc_x, float sc_y, bool flip_x = false, uint32_t tint_rgb = 0xFFFFFFu, float clip_bottom_frac = 0.0f, float rot_deg = 0.0f) {
          if (std::fabs(rot_deg) > 1.0f) {
-             draw_tex_rotated(tex_idx, cx, cy, 0.5f * (sc_x + sc_y), flip_x, tint_rgb, rot_deg);
+             draw_tex_rotated(tex_idx, cx, cy, 0.5f * (sc_x + sc_y), flip_x, tint_rgb, rot_deg, clip_bottom_frac);
              return;
          }
          if (tex_idx < 0 || tex_idx >= (int)g_textures.size()) return;
@@ -1650,7 +1654,7 @@ jobs:
          if (s.id.rfind("char_", 0) == 0) {
              if (s.eat_timer > 0.0f && !s.eat_rel.empty() && s.eat_rel != "-") {
                  if (s.eat_tex_idx < 0) s.eat_tex_idx = get_or_load_texture(s.eat_rel);
-                 if (s.eat_tex_idx >= 0) return s.eat_tex_idx;
+                 if (s.eat_tex_idx >= 0 && (((int)(s.eat_timer * 13.0f) & 1) == 0)) return s.eat_tex_idx;
              }
              if (s.is_sitting && !s.tramp_jumping && !s.sit_rel.empty() && s.sit_rel != "-") {
                  if (s.sit_tex_idx < 0) s.sit_tex_idx = get_or_load_texture(s.sit_rel);
@@ -1749,32 +1753,46 @@ jobs:
 
      static bool anchor_accepts_entity(const ParentAnchorDef& a, const SpriteEntity& s) {
          bool is_char = (s.id.rfind("char_", 0) == 0);
-         if (a.is_hand_anchor && is_char) return false;
-         if (is_char && a.owner_uid != "world") {
-             int oidx = find_entity_idx(a.owner_uid);
-             if (oidx >= 0 && entity_matches_kw(g_sprites[oidx], {"swing", "sensoryswing", "trampoline", "kiddiepool", "bathtub", "kidcar", "wagon", "bed", "chair", "couch", "sofa", "bench", "hammock"})) {
-                 return true;
-             }
+         if (a.is_hand_anchor) {
+             if (is_char || has_tag(s.tags, "tool_no_autohold") || entity_matches_kw(s, {"pizzapeel", "ovenpeel"})) return false;
          }
+         // Always honor refuse_tags FIRST (prevents floor/rug/table/oven-mouth anchors from snapping characters!)
          for (const auto& rt : a.refuse_tags) {
              if (has_tag(s.tags, rt) || (is_char && rt == "character")) return false;
          }
-         if ((a.hide_flags & 9) != 0 && !is_char && !has_tag(a.accept_tags, "*") && !has_tag(a.accept_tags, "food")) {
-             // Chair/bed/swing anchors accept characters primarily
+         if (is_char && a.owner_uid == "world") {
+             if ((a.hide_flags & 25) == 0) return false;
+             bool explicit_char = false;
+             for (const auto& at : a.accept_tags) {
+                 if (at.find("character") != std::string::npos || at == "sit") { explicit_char = true; break; }
+             }
+             return explicit_char;
+         }
+         if (is_char && a.owner_uid != "world") {
+             int oidx = find_entity_idx(a.owner_uid);
+             if (oidx >= 0) {
+                 if (entity_matches_kw(g_sprites[oidx], {"ladder", "shelf", "shelving", "table", "counter", "pizzaoven"})) return false;
+                 if (entity_matches_kw(g_sprites[oidx], {"swing", "sensoryswing", "trampoline", "kiddiepool", "bathtub", "kidcar", "golfcart", "wagon", "bed", "cot", "sleepingbag", "chair", "couch", "sofa", "bench", "hammock", "stroller"})) {
+                     return true;
+                 }
+             }
+         }
+         if ((a.hide_flags & 25) != 0 && !is_char && !has_tag(a.accept_tags, "*") && !has_tag(a.accept_tags, "food")) {
              bool accepts_prop = false;
              for (const auto& at : a.accept_tags) {
                  if (at.find("character") == std::string::npos && has_tag(s.tags, at)) { accepts_prop = true; break; }
              }
              if (!accepts_prop) return false;
          }
-         if (a.accept_tags.empty() || has_tag(a.accept_tags, "*")) return true;
+         if (a.is_cook && (s.has_cookable || s.is_food || has_tag(s.tags, "cookable") || has_tag(s.tags, "food") || entity_matches_kw(s, {"dough", "pizza"}))) {
+             return !is_char;
+         }
+         if (a.accept_tags.empty() || has_tag(a.accept_tags, "*")) return !is_char;
          if (is_char) {
              for (const auto& at : a.accept_tags) {
                  if (at.find("character") != std::string::npos || at == "player" || at == "sit") return true;
              }
-         }
-         if (a.is_cook && (s.has_cookable || s.is_food || has_tag(s.tags, "cookable") || has_tag(s.tags, "food"))) {
-             return true;
+             return false;
          }
          for (const auto& at : a.accept_tags) {
              if (has_tag(s.tags, at)) return true;
@@ -2286,7 +2304,7 @@ jobs:
                      }
                  }
                  g_parent_anchors.push_back(std::move(pa));
-             } else if (cmd == "cook_anchor") {
+             } else if (cmd == "cook_anchor" || cmd == "cook_on_anchor") {
                  std::string aid;
                  float csec = 4.0f, bsec = 8.0f;
                  std::string cmode, lsfx, dsfx;
@@ -3566,15 +3584,17 @@ jobs:
                      return false;
                  }
 
-                 // 4e. Feeding Food (3 bites) or Filled Drink Cup to Character's Mouth Zone
-                 if (s.is_food || (s.has_fillable && s.is_filled && s.fillable_is_drink)) {
-                     float mouth_y = ch.y - std::max(12.0f, ch_h * 0.22f);
-                     float mouth_r = std::max(26.0f, ch_w * 0.40f);
-                     float dx = s.x - ch.x;
-                     float dy = s.y - mouth_y;
-                     if (dx * dx + dy * dy <= mouth_r * mouth_r) {
+                 // 4e. Feeding Food (3 bites) or Filled Drink Cup to Character's Head/Muzzle Zone (checked BEFORE 4f paw snap!)
+                 const bool is_edible_or_drink = s.is_food || has_tag(s.tags, "food") || (s.has_fillable && s.is_filled && s.fillable_is_drink);
+                 if (is_edible_or_drink) {
+                     float mouth_y = ch.y - ch_h * 0.14f;
+                     float mouth_rx = std::max(30.0f, ch_w * 0.56f);
+                     float mouth_ry = std::max(28.0f, ch_h * 0.34f);
+                     float ndx = (s.x - ch.x) / mouth_rx;
+                     float ndy = (s.y - mouth_y) / mouth_ry;
+                     if (ndx * ndx + ndy * ndy <= 1.0f || s.y <= ch.y + ch_h * 0.04f) {
                          ch.is_frozen = false;
-                         ch.eat_timer = 0.72f;
+                         ch.eat_timer = 0.85f;
                          ch.bounce_t = 0.45f;
                          if (s.has_fillable && s.is_filled && s.fillable_is_drink) {
                              if (!play_char_action_sfx(ch, "drink", 240))
@@ -3584,6 +3604,7 @@ jobs:
                              if (et >= 0) s.tex_idx = et;
                              return false;
                          } else {
+                             s.is_food = true;
                              play_clip((g_sfx_chomp >= 0) ? g_sfx_chomp : g_sfx_tap, 240, false);
                              play_char_action_sfx(ch, "eat", 235);
                              if (--s.bites_left <= 0) {
@@ -3591,14 +3612,21 @@ jobs:
                                  g_sprites.erase(g_sprites.begin() + drag_i);
                                  return true;
                              }
-                             s.bounce_t = 0.32f;
+                             s.bounce_t = 0.34f;
                              return false;
                          }
                      }
                  }
 
-                 // 4f. Dual-Hand Torso/Arm Drop -> Snap Holdable Prop into Right or Left Character Paw!
-                 if (s.y >= ch.y - ch_h * 0.14f) {
+                 // 4f. Dual-Hand Torso/Arm Drop -> Snap Holdable Small/Medium Prop into Right or Left Character Paw (excludes pizza peels & oversized tools!)
+                 int s_utex = resolve_active_entity_texture(s);
+                 float s_sc = entity_effective_scale(s);
+                 float s_dw = (s_utex >= 0 && s_utex < (int)g_textures.size()) ? (g_textures[s_utex].w() * s_sc) : 28.0f;
+                 float s_dh = (s_utex >= 0 && s_utex < (int)g_textures.size()) ? (g_textures[s_utex].h() * s_sc) : 28.0f;
+                 const bool allow_paw_hold = !has_tag(s.tags, "tool_no_autohold") &&
+                                             !entity_matches_kw(s, {"pizzapeel", "ovenpeel", "rake", "broom", "mop"}) &&
+                                             (s_dw <= 62.0f && s_dh <= 68.0f);
+                 if (allow_paw_hold && s.y >= ch.y - ch_h * 0.08f) {
                      bool use_left = false;
                      if (ch.held_child_uid.empty() && ch.held_left_uid.empty()) {
                          if (std::fabs(s.x - ch.x) > 3.0f) ch.flip_x = (s.x < ch.x);
@@ -3651,14 +3679,23 @@ jobs:
                  SpriteEntity& tgt = g_sprites[ti];
                  if (!tgt.visible || tgt.z_layer == 0 || tgt.id.rfind("char_", 0) == 0) continue;
                  float dx = s.x - tgt.x, dy = s.y - tgt.y;
-                 if (dx * dx + dy * dy > 38.0f * 38.0f) continue;
+                 float hit_r = (!tgt.builder_stages.empty() || entity_matches_kw(tgt, {"pizzaoven", "oven", "bbq", "grill", "pileofdirt", "dirtpile"})) ? 54.0f : 38.0f;
+                 if (dx * dx + dy * dy > hit_r * hit_r) continue;
 
-                 // 5a0. Progressive Builder Box -> Placeholder Drop
+                 // 5a0. Progressive Builder Box -> Placeholder Drop, OR Pizza Peel / Dough -> Completed Pizza Oven!
                  if (!s.builder_target_uid.empty() && s.builder_target_uid == tgt.id && !tgt.builder_stages.empty()) {
                      s.x = tgt.x + 28.0f;
                      s.y = tgt.y + 8.0f;
                      advance_builder_stage((int)ti);
                      return false;
+                 }
+                 if (!tgt.builder_stages.empty() && tgt.builder_stage_idx + 1 >= (int)tgt.builder_stages.size()) {
+                     if (entity_matches_kw(s, {"pizzapeel", "ovenpeel"})) {
+                         s.x = tgt.x + 24.0f;
+                         s.y = tgt.y + 16.0f;
+                         advance_builder_stage((int)ti);
+                         return false;
+                     }
                  }
 
                  // 5a. Filler or Water Source -> Fillable (colored liquid + splash droplets)
@@ -3695,13 +3732,13 @@ jobs:
                      return false;
                  }
 
-                 // 5b2. Shovel / Spade / Trowel -> Dirt Mound (Digs & Plants!) and Rake / Broom -> Leaf Pile!
+                 // 5b2. Shovel / Spade / Trowel -> Dirt Mound (Digs/clears dirt mound cleanly with dust puff; only plants on true garden growables!)
                  if (entity_matches_kw(s, {"shovel", "spade", "trowel"}) &&
                      (tgt.has_growable || entity_matches_kw(tgt, {"pileofdirt", "dirtpile", "sandpit"}))) {
-                     emit_puff_burst(tgt.x, tgt.y - 4.0f, 10);
+                     emit_puff_burst(tgt.x, tgt.y - 4.0f, 12);
                      tgt.bounce_t = 0.42f;
                      s.bounce_t = 0.30f;
-                     play_entity_drop_foley(s, 235);
+                     play_entity_foley(tgt, 235, false);
                      if (tgt.has_growable) {
                          if (tgt.grow_stage == 0) {
                              tgt.grow_stage = 1;
@@ -3713,6 +3750,12 @@ jobs:
                              tgt.grow_stage = 3;
                              int gt = get_or_load_texture(tgt.grown_rel);
                              if (gt >= 0) tgt.tex_idx = gt;
+                         }
+                     } else if (!entity_matches_kw(tgt, {"sandpit"})) {
+                         // Dig & flatten dirt mound cleanly (never swaps to Backyard_Dawn brown paper bag!)
+                         tgt.scale *= 0.68f;
+                         if (tgt.scale < 0.26f) {
+                             tgt.visible = false;
                          }
                      }
                      return false;
@@ -3842,8 +3885,9 @@ jobs:
                      }
                  }
 
-                 // 5i. Direct Appliance Cooking Fallback
-                 if ((s.has_cookable || s.is_food) && &tgt != &s && !tgt.is_food &&
+                 // 5i. Direct Appliance Cooking Fallback (requires progressive builders like Pizza Oven to be fully built first!)
+                 const bool builder_ready = tgt.builder_stages.empty() || (tgt.builder_stage_idx + 1 >= (int)tgt.builder_stages.size());
+                 if (builder_ready && (s.has_cookable || s.is_food) && &tgt != &s && !tgt.is_food &&
                      entity_matches_kw(tgt, {"bbq", "grill", "stove", "burner", "oven", "microwave", "toaster", "frypan", "saucepan", "_pan"})) {
                      std::string dyn_aid = "dyn_cook_" + tgt.id;
                      bool exists_pa = false;
@@ -3902,16 +3946,49 @@ jobs:
              }
          }
 
-         // 5k. Playground Slides when dropping a Character (Trampolines, Pools, Swings & Vehicles snap via ParentAnchors!)
+         // 5k. Playground Slides & Full-Pad Trampoline Drop when releasing a Character!
          if (is_char) {
              for (size_t ti = 0; ti < g_sprites.size(); ++ti) {
                  if ((int)ti == drag_i) continue;
                  SpriteEntity& prop = g_sprites[ti];
                  if (!prop.visible || is_entity_door_gated_hidden(prop) || prop.z_layer == 0 || prop.id.rfind("char_", 0) == 0) continue;
+                 int ptex = resolve_active_entity_texture(prop);
+                 float psc = entity_effective_scale(prop);
+                 float pw = (ptex >= 0 && ptex < (int)g_textures.size()) ? (g_textures[ptex].w() * psc) : 64.0f;
+                 float ph = (ptex >= 0 && ptex < (int)g_textures.size()) ? (g_textures[ptex].h() * psc) : 54.0f;
                  float dx = s.x - prop.x, dy = s.y - prop.y;
-                 if (dx * dx + dy * dy > 52.0f * 52.0f) continue;
 
-                 if (entity_matches_kw(prop, {"slide", "hillslide"})) {
+                 if (entity_matches_kw(prop, {"trampoline"}) && std::fabs(dx) <= std::max(44.0f, pw * 0.44f) && std::fabs(dy) <= std::max(44.0f, ph * 0.46f)) {
+                     std::string taid;
+                     float tax = prop.x, tay = prop.y - 6.0f;
+                     for (const auto& pa : g_parent_anchors) {
+                         if (pa.owner_uid == prop.id && anchor_accepts_entity(pa, s)) {
+                             taid = pa.aid;
+                             anchor_world_pos(pa, tax, tay);
+                             break;
+                         }
+                     }
+                     if (taid.empty()) {
+                         taid = "dyn_tramp_" + prop.id;
+                         ParentAnchorDef npa;
+                         npa.aid = taid; npa.owner_uid = prop.id; npa.ox = 0.0f; npa.oy = -6.0f; npa.radius = 34.0f;
+                         npa.accept_tags = {"character"};
+                         g_parent_anchors.push_back(std::move(npa));
+                     }
+                     s.anchored_to_aid = taid;
+                     s.x = tax; s.y = tay;
+                     s.vx = s.vy = 0.0f;
+                     s.has_gravity = false;
+                     s.is_sitting = false;
+                     s.tramp_jumping = true;
+                     s.tramp_phase = 0.1f;
+                     s.tramp_amp = 28.0f;
+                     play_entity_foley(prop, 235, false);
+                     play_char_action_sfx(s, "tickle", 230);
+                     return false;
+                 }
+
+                 if (dx * dx + dy * dy <= 52.0f * 52.0f && entity_matches_kw(prop, {"slide", "hillslide"})) {
                      s.is_sitting = true;
                      s.slide_timer = 0.95f;
                      s.slide_vx = (prop.x < g_room_w * 0.5f) ? 2.2f : -2.2f;
@@ -3961,7 +4038,7 @@ jobs:
              if (!anchor_world_pos(pa, ax, ay)) continue;
              float dx = s.x - ax, dy = s.y - ay;
              float d2 = dx * dx + dy * dy;
-             float r = pa.radius + (pa.is_hand_anchor ? 12.0f : 22.0f);
+             float r = pa.radius + (pa.is_hand_anchor ? 8.0f : ((pa.owner_uid == "world") ? 0.0f : 4.0f));
              if (d2 <= r * r && d2 < best_d2) {
                  best_d2 = d2;
                  best_ai = (int)ai;
@@ -4001,6 +4078,10 @@ jobs:
                          s.wet_timer = 10.0f;
                          emit_splash_burst(s.x, s.y + 4.0f, 0xFF64D8FFu, 12);
                          play_entity_foley(ow, 240, false);
+                     } else if ((pa.hide_flags & 16) != 0 || entity_matches_kw(ow, {"bed_", "bingobed", "blueybed", "cot", "sleepingbag"})) {
+                         // Tucked under bed covers (__fg.png blanket): keep straight upper torso rather than wide chair-sit pose!
+                         s.is_sitting = false;
+                         play_char_action_sfx(s, "sit", 220);
                      } else {
                          s.is_sitting = true;
                          if (entity_matches_kw(ow, {"swing", "sensoryswing"})) {
@@ -4008,7 +4089,7 @@ jobs:
                          }
                          play_char_action_sfx(s, "sit", 230);
                      }
-                 } else if ((pa.hide_flags & 9) != 0) {
+                 } else if ((pa.hide_flags & 25) != 0) {
                      s.is_sitting = true;
                      play_char_action_sfx(s, "sit", 230);
                  }
@@ -4287,14 +4368,21 @@ jobs:
                      mg.timer_f = std::max(0.0f, mg.timer_f - dt);
                      mg.phase_f += 0.11f;
                      if (mg.kind == "swing") {
-                         s.tilt_offset_x = std::sin(mg.phase_f) * 14.0f;
-                         s.anim_offset_y = -std::fabs(std::sin(mg.phase_f)) * 5.0f;
+                         int stex = resolve_active_entity_texture(s);
+                         float ssc = entity_effective_scale(s);
+                         float half_h = (stex >= 0 && stex < (int)g_textures.size()) ? (0.5f * g_textures[stex].h() * ssc) : 42.0f;
+                         float damp = std::min(1.0f, mg.timer_f * 0.55f);
+                         float theta = std::sin(mg.phase_f) * 0.28f * damp;
+                         // Exact top-branch pinned pendulum: top of rope (0, -half_h) stays stationary while plank/cocoon swings along arc!
+                         s.tilt_offset_x = half_h * std::sin(theta);
+                         s.anim_offset_y = -half_h * (1.0f - std::cos(theta));
+                         s.tilt_angle_deg = -theta * (180.0f / 3.14159265f);
                      } else if (mg.kind == "seesaw") {
                          s.anim_offset_y = std::sin(mg.phase_f) * 5.0f;
                      } else {
                          s.tilt_offset_x = std::sin(mg.phase_f * 0.6f) * 36.0f;
                      }
-                     if (mg.timer_f <= 0.0f) { s.tilt_offset_x = 0.0f; s.anim_offset_y = 0.0f; }
+                     if (mg.timer_f <= 0.0f) { s.tilt_offset_x = 0.0f; s.anim_offset_y = 0.0f; s.tilt_angle_deg = 0.0f; }
                  } else if (mg.kind == "lamp_cord" && mg.timer_f > 0.0f) {
                      mg.timer_f = std::max(0.0f, mg.timer_f - dt);
                      if (mg.timer_f <= 0.0f) s.anim_offset_y = 0.0f;
@@ -4328,8 +4416,19 @@ jobs:
                  if (found_pa->owner_uid != "world") {
                      int oidx = find_entity_idx(found_pa->owner_uid);
                      if (oidx >= 0) {
-                         ax += g_sprites[oidx].tilt_offset_x;
-                         ay += g_sprites[oidx].anim_offset_y;
+                         const SpriteEntity& ow = g_sprites[oidx];
+                         if (!found_pa->is_hand_anchor && std::fabs(ow.tilt_angle_deg) > 0.5f) {
+                             // Rotate anchor offset (ox, oy) rigidly around swing center so seated rider stays glued to swing plank/cocoon!
+                             float rad = ow.tilt_angle_deg * (3.14159265f / 180.0f);
+                             float cs = std::cos(rad), sn = std::sin(rad);
+                             float rel_x = ax - ow.x, rel_y = ay - ow.y;
+                             ax = ow.x + ow.tilt_offset_x + (rel_x * cs + rel_y * sn);
+                             ay = ow.y + ow.anim_offset_y + (-rel_x * sn + rel_y * cs);
+                             s.tilt_angle_deg = ow.tilt_angle_deg;
+                         } else {
+                             ax += ow.tilt_offset_x;
+                             ay += ow.anim_offset_y;
+                         }
                      }
                  }
                  s.x = ax;
@@ -4705,7 +4804,7 @@ jobs:
 
      static bool is_vehicle_entity(const SpriteEntity& s) {
          return s.id.rfind("char_", 0) != 0 &&
-                entity_matches_kw(s, {"kidcar", "wagon", "cart", "trolley", "scooter", "skateboard", "stroller", "wheelbarrow", "canoe", "boat"});
+                entity_matches_kw(s, {"kidcar", "golfcart", "wagon", "cart", "trolley", "scooter", "skateboard", "stroller", "wheelbarrow", "canoe", "boat", "trike", "rideon"});
      }
 
      static int compute_render_z(int idx) {
@@ -4789,7 +4888,7 @@ jobs:
              }
 
              if (g_mode == SceneMode::Room) {
-                 if (tx >= SCREEN_W - 52 && ty <= 48 && g_has_hub_blu) {
+                 if (tx <= 46 && ty <= 44 && g_has_hub_blu) {
                      play_clip(g_sfx_tap, 220);
                      g_pending_scene = "hub.blu";
                      return;
@@ -4958,6 +5057,27 @@ jobs:
                          return;
                      }
 
+                     // If tapping the lower body/seat area of a character seated inside a vehicle (wagon, golf cart, kidcar),
+                     // drive the vehicle with its seated passenger instead of yanking the passenger out onto the grass!
+                     if (is_char && !s.anchored_to_aid.empty() && ty >= sy - hh * 0.28f) {
+                         for (const auto& pa : g_parent_anchors) {
+                             if (pa.aid == s.anchored_to_aid && pa.owner_uid != "world") {
+                                 int v_oidx = find_entity_idx(pa.owner_uid);
+                                 if (v_oidx >= 0 && g_sprites[v_oidx].draggable && is_vehicle_entity(g_sprites[v_oidx])) {
+                                     SpriteEntity& veh = g_sprites[v_oidx];
+                                     float vsx = (veh.x + veh.tilt_offset_x) - (veh.world_space ? g_cam_x : 0.0f);
+                                     float vsy = veh.y + veh.anim_offset_y;
+                                     g_drag_idx = v_oidx;
+                                     g_drag_ox = vsx - (float)tx;
+                                     g_drag_oy = vsy - (float)ty;
+                                     veh.pull_start_coord = (veh.track_axis == 'y') ? veh.y : veh.x;
+                                     break;
+                                 }
+                             }
+                         }
+                         if (g_drag_idx >= 0) break;
+                     }
+
                      if (s.draggable) {
                          s.puzzle_locked = false;
                          g_drag_idx = idx;
@@ -4977,19 +5097,22 @@ jobs:
              }
          } else if (touch_down) {
              g_idle_vo_cooldown = std::max(g_idle_vo_cooldown, 2100);
-             if (g_tray_drag_ridx >= 0 && g_tray_drag_ridx < (int)g_roster.size() && ty < 158) {
-                 int cidx = spawn_or_toggle_roster_char(g_roster[g_tray_drag_ridx], g_cam_x + (float)tx, (float)ty, false);
+             if (g_tray_drag_ridx >= 0 && g_tray_drag_ridx < (int)g_roster.size() && ty < 162) {
+                 float foot_lift_y = std::max(28.0f, (float)ty - 14.0f);
+                 int cidx = spawn_or_toggle_roster_char(g_roster[g_tray_drag_ridx], g_cam_x + (float)tx, foot_lift_y, false);
                  g_tray_drag_ridx = -1;
                  if (cidx >= 0) {
+                     detach_entity_from_anchors(g_sprites[cidx]);
                      g_drag_idx = cidx;
                      g_drag_ox = 0.0f;
-                     g_drag_oy = 0.0f;
+                     g_drag_oy = -14.0f;
                  }
              }
              if (g_drag_idx >= 0 && g_drag_idx < (int)g_sprites.size()) {
                  SpriteEntity& s = g_sprites[g_drag_idx];
+                 int detach_thr = s.is_food ? 20 : 12;
                  if (!s.anchored_to_aid.empty() && !is_vehicle_entity(s) &&
-                     (std::abs(tx - g_press_start_x) + std::abs(ty - g_press_start_y) > 10)) {
+                     (std::abs(tx - g_press_start_x) + std::abs(ty - g_press_start_y) > detach_thr)) {
                      detach_entity_from_anchors(s);
                  }
                  float new_sx = (float)tx + g_drag_ox;
@@ -5042,14 +5165,27 @@ jobs:
              }
          } else if (just_released) {
              if (g_tray_drag_ridx >= 0 && g_tray_drag_ridx < (int)g_roster.size()) {
-                 spawn_or_toggle_roster_char(g_roster[g_tray_drag_ridx]);
+                 // Tapping a tray portrait spawns them if absent, or focuses/waves them if already in room (never accidentally deletes them!)
+                 int cidx = spawn_or_toggle_roster_char(g_roster[g_tray_drag_ridx], g_cam_x + SCREEN_W * 0.5f, 158.0f, false);
+                 if (cidx >= 0 && cidx < (int)g_sprites.size()) {
+                     g_sprites[cidx].bounce_t = 0.42f;
+                     g_cam_x = std::max(0.0f, std::min(std::max(0.0f, g_room_w - (float)SCREEN_W), g_sprites[cidx].x - SCREEN_W * 0.5f));
+                 }
                  g_tray_drag_ridx = -1;
              }
              if (g_drag_idx >= 0 && g_drag_idx < (int)g_sprites.size()) {
                  SpriteEntity& ds = g_sprites[g_drag_idx];
                  ds.tilt_angle_deg = 0.0f;
                  int moved = std::abs(tx - g_press_start_x) + std::abs(ty - g_press_start_y);
-                 if (moved <= 12) {
+                 // Dragging a character down into the open character drawer puts them back into the tray cleanly
+                 if (g_tray_open && ty >= 172 && moved > 16 && ds.id.rfind("char_", 0) == 0) {
+                     for (auto& rc : g_roster) {
+                         if ("char_" + rc.id == ds.id) {
+                             spawn_or_toggle_roster_char(rc, -1.0f, 162.0f, true);
+                             break;
+                         }
+                     }
+                 } else if (moved <= 16 || (ds.is_food && !ds.anchored_to_aid.empty() && moved <= 24)) {
                      if (!ds.switch_rels.empty()) {
                          ds.switch_idx = (ds.switch_idx + 1) % (int)ds.switch_rels.size();
                          int nt = get_or_load_texture(ds.switch_rels[ds.switch_idx]);
@@ -5100,7 +5236,7 @@ jobs:
          }
 
          // Two-stage Container Foreground Masking Pass (Back -> Seated Occupants -> Front Rim/Net/Cocoon/Blanket -> Held Items -> Walking Characters!)
-         struct PendingFg { int tex; float sx, sy, sc; bool flip; uint32_t tint; int z_draw; };
+         struct PendingFg { int tex; float sx, sy, sc; bool flip; uint32_t tint; int z_draw; float rot_deg; };
          std::vector<PendingFg> fg_queue;
 
          for (int idx : draw_order) {
@@ -5113,7 +5249,7 @@ jobs:
 
              for (auto it = fg_queue.begin(); it != fg_queue.end(); ) {
                  if (it->z_draw <= cur_rz) {
-                     draw_tex_scaled(it->tex, it->sx, it->sy, it->sc, it->sc, it->flip, it->tint);
+                     draw_tex_scaled(it->tex, it->sx, it->sy, it->sc, it->sc, it->flip, it->tint, 0.0f, it->rot_deg);
                      it = fg_queue.erase(it);
                  } else {
                      ++it;
@@ -5125,10 +5261,10 @@ jobs:
                  for (const auto& pa : g_parent_anchors) {
                      if (pa.aid == s.anchored_to_aid && pa.owner_uid != "world") {
                          int oidx = find_entity_idx(pa.owner_uid);
-                         if (oidx >= 0 && g_sprites[oidx].fg_tex_idx < 0) {
+                         if (oidx >= 0) {
                              const SpriteEntity& ow = g_sprites[oidx];
-                             if ((pa.hide_flags & 1) != 0 || entity_matches_kw(ow, {"sensoryswing", "kiddiepool", "bathtub", "kidcar", "wagon", "sleepingbag"})) {
-                                 clip_bot = 0.36f;
+                             if ((pa.hide_flags & 1) != 0 || entity_matches_kw(ow, {"sensoryswing", "kiddiepool", "bathtub", "kidcar", "golfcart", "wagon", "sleepingbag", "bed_", "bingobed", "blueybed", "cot"})) {
+                                 clip_bot = (ow.fg_tex_idx >= 0) ? 0.30f : 0.38f;
                              }
                          }
                          break;
@@ -5145,11 +5281,11 @@ jobs:
              if (s.world_space) draw_entity_v3_overlays(s, sx, sy);
 
              if (s.fg_tex_idx >= 0) {
-                 fg_queue.push_back({s.fg_tex_idx, sx, sy + s.fg_oy * sc, sc, s.flip_x, s.tint_rgb, s.z_layer + 2});
+                 fg_queue.push_back({s.fg_tex_idx, sx, sy + s.fg_oy * sc, sc, s.flip_x, s.tint_rgb, s.z_layer + 2, s.tilt_angle_deg});
              }
          }
          for (const auto& fg : fg_queue) {
-             draw_tex_scaled(fg.tex, fg.sx, fg.sy, fg.sc, fg.sc, fg.flip, fg.tint);
+             draw_tex_scaled(fg.tex, fg.sx, fg.sy, fg.sc, fg.sc, fg.flip, fg.tint, 0.0f, fg.rot_deg);
          }
 
          if (g_mode == SceneMode::Room) {
@@ -5226,16 +5362,16 @@ jobs:
 
          if (g_mode == SceneMode::Room) {
              if (g_has_hub_blu) {
-                 fill_circle(SCREEN_W - 22, 21, 15, 0x38000000u);
-                 fill_circle(SCREEN_W - 22, 20, 15, 0xFFFFFFFFu);
-                 fill_circle(SCREEN_W - 22, 20, 13, 0xFF59B6F0u);
+                 fill_circle(22, 21, 15, 0x38000000u);
+                 fill_circle(22, 20, 15, 0xFFFFFFFFu);
+                 fill_circle(22, 20, 13, 0xFF59B6F0u);
                  if (g_home_tex >= 0 && g_home_tex < (int)g_textures.size()) {
                      const TextureRGBA& t = g_textures[g_home_tex];
                      float sc = 20.0f / std::max(1, std::max(t.w(), t.h()));
-                     draw_tex_scaled(g_home_tex, SCREEN_W - 22.0f, 20.0f, sc, sc, false);
+                     draw_tex_scaled(g_home_tex, 22.0f, 20.0f, sc, sc, false);
                  } else {
-                     for (int dy = 0; dy < 7; ++dy) fill_rect(SCREEN_W - 22 - dy, 13 + dy, dy * 2 + 1, 1, 0xFFFFFFFFu);
-                     fill_rect(SCREEN_W - 27, 20, 11, 7, 0xFFFFFFFFu);
+                     for (int dy = 0; dy < 7; ++dy) fill_rect(22 - dy, 13 + dy, dy * 2 + 1, 1, 0xFFFFFFFFu);
+                     fill_rect(17, 20, 11, 7, 0xFFFFFFFFu);
                  }
              }
 
@@ -5294,8 +5430,8 @@ jobs:
              if (g_pos_total_dollarbucks > 0) {
                  std::string db_str = "$" + std::to_string(g_pos_total_dollarbucks);
                  int pw = (int)db_str.size() * 6 + 16;
-                 fill_rounded_rect(8, 6, pw, 18, 7, 0xEE6CC267u);
-                 draw_text_centered(8 + pw / 2, 12, db_str, 0xFFFFFFFFu);
+                 fill_rounded_rect(46, 11, pw, 18, 7, 0xEE6CC267u);
+                 draw_text_centered(46 + pw / 2, 17, db_str, 0xFFFFFFFFu);
              }
 
              if (g_show_debug_toasts && g_hud_toast_timer > 0 && !g_hud_toast.empty()) {
@@ -5406,7 +5542,7 @@ jobs:
      RETRO_API void retro_get_system_info(retro_system_info* info) {
          std::memset(info, 0, sizeof(*info));
          info->library_name = "Bluey LeapsterGS";
-         info->library_version = "4.1-vr5";
+         info->library_version = "5.0-vr5";
          info->valid_extensions = "blu";
          info->need_fullpath = true;
          info->block_extract = false;
@@ -5601,7 +5737,7 @@ jobs:
      systemid = "bluey_leapstergs"
      license = "Custom"
      permissions = ""
-     display_version = "4.1-vr5"
+     display_version = "5.0-vr5"
      supports_no_game = "false"
      INFO_EOF
 
@@ -5752,7 +5888,7 @@ jobs:
     if: always()
     uses: actions/upload-artifact@v4
     with:
-      name: bluey_libretro_leapstergs_vr5_v4_1
+      name: bluey_libretro_leapstergs_vr5_v5_0
       path: |
         bluey_libretro.so
         bluey_libretro.info
