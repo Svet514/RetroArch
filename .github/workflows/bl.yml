@@ -1,4 +1,4 @@
-name: Build Bluey LeapsterGS Native 2.5D Libretro Core (Cortex-A9 VFPv3-D16 Non-NEON GLIBC 2.17)
+name: Build Bluey LeapsterGS Native 2.5D Libretro Core (Cortex-A9 VFPv3-D16 Non-NEON GLIBC 2.17) 
 
 on:
   workflow_dispatch:
