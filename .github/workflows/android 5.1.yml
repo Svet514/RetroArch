@@ -22,7 +22,7 @@ jobs:
      curl -fsSL https://raw.githubusercontent.com/nothings/stb/f75e8d1cad7d90d72ef7a4661f1b994ef78b4e31/stb_image.h -o bluey_src/stb_image.h
 
      cat << 'CPP_EOF' > bluey_src/bluey_libretro.cpp
-     // bluey_libretro.cpp (v5.0-vr5 — Exact Seat/Floor Anchors, Chomping/Eating Priority, Vehicle Riders, Pendulum Swings, Pizza Oven & Top-Left HUD)
+     // bluey_libretro.cpp (v5.2-vr5 — Open-Door Interior Z-Promotion & Alpha Hit-Test, Unity propaction_eat Tags, Lazy Spawner/Foley Loader & Top-Left HUD)
      // Native C++17 Libretro Core for "Bluey: Let's Play!" on LeapsterGS (LF2000 Cortex-A9 VFPv3-D16, non-NEON)
      // V3 Complete Data-Driven Entity-Component, Tag, Anchor, Signal, Recipe, Pose & Mini-Game Runtime:
      // - VR5 Cold-Boot GL OOM Safe: Defaults to RGB565 scanout (zero GLES2 BGRA8888 conversion alloc spike in init_video)
@@ -462,6 +462,8 @@ jobs:
 
          int sfx_idx = -1;
          int alt_sfx_idx = -1;
+         std::string sfx_rel_lazy;
+         std::string alt_sfx_rel_lazy;
          bool is_food = false;
 
          // Spawner
@@ -471,6 +473,8 @@ jobs:
          std::vector<std::string> spawn_tags;
          int spawn_seq = 0;
          uint32_t last_spawn_tick = 0;
+
+         bool is_spawner_entity() const { return (!spawn_png_rel.empty() && spawn_png_rel != "-") || spawn_tex_idx >= 0; }
 
          std::string target_scene;
          float bounce_t = 0.0f;
@@ -868,7 +872,7 @@ jobs:
      static void classify_entity_item_families(SpriteEntity& s) {
          if (s.id.rfind("char_", 0) == 0 || s.z_layer == 0) return;
 
-         const bool is_fixture = (s.blu_fixed_static || s.is_hanging_fruit || s.spawn_tex_idx >= 0 || !s.target_scene.empty() ||
+         const bool is_fixture = (s.blu_fixed_static || s.is_hanging_fruit || s.is_spawner_entity() || !s.target_scene.empty() ||
                                   entity_matches_kw(s, {"table", "chair", "couch", "sofa", "shelf", "fridge", "oven",
                                                         "stove", "cabinet", "bed_", "bingobed", "blueybed", "bathtub", "kiddiepool",
                                                         "trampoline", "swing", "hose", "tapwater", "faucet", "shower", "stump",
@@ -908,17 +912,19 @@ jobs:
          if (entity_matches_kw(s, {"wateringcan", "hose", "waterjug", "waterbottle", "kettle", "teapot"})) {
              add_unique_tag(s.tags, "water");
          }
-         if (entity_matches_kw(s, {"bread", "toast", "egg", "omelette", "sausage", "meat", "burger", "patty",
-                                   "pancake", "waffle", "bacon", "steak", "pizza", "pizzadough", "dough", "pie", "cake", "cookie",
-                                   "fruit", "apple", "banana", "berry", "mango", "orange", "carrot", "corn",
-                                   "broccoli", "tomato", "cheese", "sandwich", "icecream", "popsicle", "muffin_food",
-                                   "cupcake", "donut", "lolly", "candy", "biscuit", "cereal", "pasta", "noodle", "sushi"}) &&
-             !is_fixture && s.spawn_tex_idx < 0 && !s.has_filler && !s.has_growable) {
+         if ((has_tag(s.tags, "propaction_eat") || has_tag(s.tags, "food") ||
+              entity_matches_kw(s, {"bread", "toast", "egg", "omelette", "sausage", "meat", "burger", "patty",
+                                    "pancake", "waffle", "bacon", "steak", "pizza", "pizzadough", "dough", "pie", "cake", "cookie",
+                                    "fruit", "apple", "banana", "berry", "mango", "orange", "lemon", "pear", "avocado",
+                                    "beetroot", "celery", "salad", "pavlova", "carrot", "corn",
+                                    "broccoli", "tomato", "cheese", "sandwich", "icecream", "popsicle", "muffin_food",
+                                    "cupcake", "donut", "lolly", "candy", "biscuit", "cereal", "pasta", "noodle", "sushi"})) &&
+             !is_fixture && !s.is_spawner_entity() && !s.has_filler && !s.has_growable) {
              s.is_food = true;
              add_unique_tag(s.tags, "food");
          }
          if (entity_matches_kw(s, {"bread", "egg", "sausage", "meat", "patty", "bacon", "steak", "waffle", "pancake", "pizza", "pizzadough", "dough", "omelette"}) &&
-             !is_fixture && s.spawn_tex_idx < 0) {
+             !is_fixture && !s.is_spawner_entity()) {
              s.has_cookable = true;
              add_unique_tag(s.tags, "cookable");
          }
@@ -935,7 +941,7 @@ jobs:
              }
          }
 
-         if (!is_fixture && s.spawn_tex_idx < 0 && s.switch_rels.empty() && s.alt_tex_idx < 0 && s.signal_taps.empty()) {
+         if (!is_fixture && !s.is_spawner_entity() && s.switch_rels.empty() && s.alt_tex_idx < 0 && s.signal_taps.empty()) {
              if (s.is_food || s.has_cookable || s.has_fillable || s.has_seed_bag || s.has_puzzle_piece || s.wear_slot > 0 ||
                  has_tag(s.tags, "propaction_hold") || has_tag_substr(s.tags, "ingredient_") ||
                  has_tag(s.tags, "cleaner") || has_tag(s.tags, "crayon") || has_tag(s.tags, "payment") ||
@@ -1021,6 +1027,16 @@ jobs:
          int didx = find_entity_idx(s.gate_door_uid);
          if (didx < 0) return false;
          return !is_door_currently_open(g_sprites[didx], s.gate_open_min);
+     }
+
+     static bool is_gating_or_door_entity(const SpriteEntity& s) {
+         if (s.draggable || (s.switch_rels.empty() && s.alt_tex_idx < 0)) return false;
+         if (s.z_layer == 13 || entity_matches_kw(s, {"door", "shed_01", "_shed", "fridge_door", "cupboard", "wardrobe", "closet"}))
+             return true;
+         for (const auto& ch : g_sprites) {
+             if (!ch.gate_door_uid.empty() && ch.gate_door_uid == s.id) return true;
+         }
+         return false;
      }
 
      static void update_core_options() {
@@ -1404,6 +1420,27 @@ jobs:
          return false;
      }
 
+     static int ensure_spawn_texture_loaded(SpriteEntity& s) {
+         if (s.spawn_tex_idx < 0 && !s.spawn_png_rel.empty() && s.spawn_png_rel != "-") {
+             s.spawn_tex_idx = get_or_load_texture(s.spawn_png_rel);
+         }
+         return s.spawn_tex_idx;
+     }
+
+     static int resolve_entity_sfx_idx(SpriteEntity& s) {
+         if (s.sfx_idx < 0 && !s.sfx_rel_lazy.empty() && s.sfx_rel_lazy != "-") {
+             s.sfx_idx = get_or_load_wav(s.sfx_rel_lazy);
+         }
+         return s.sfx_idx;
+     }
+
+     static int resolve_entity_alt_sfx_idx(SpriteEntity& s) {
+         if (s.alt_sfx_idx < 0 && !s.alt_sfx_rel_lazy.empty() && s.alt_sfx_rel_lazy != "-") {
+             s.alt_sfx_idx = get_or_load_wav(s.alt_sfx_rel_lazy);
+         }
+         return s.alt_sfx_idx;
+     }
+
      static void play_entity_foley(SpriteEntity& s, int vol_q8 = 235, bool is_char = false) {
          if (is_char && !s.char_slug.empty()) {
              if (play_char_action_sfx(s, "tickle", vol_q8)) return;
@@ -1418,7 +1455,8 @@ jobs:
                  return;
              }
          }
-         play_clip((s.sfx_idx >= 0) ? s.sfx_idx : g_sfx_tap, vol_q8, false);
+         int sidx = resolve_entity_sfx_idx(s);
+         play_clip((sidx >= 0) ? sidx : g_sfx_tap, vol_q8, false);
      }
 
      static void play_entity_drop_foley(SpriteEntity& s, int vol_q8 = 225) {
@@ -1429,8 +1467,9 @@ jobs:
                  return;
              }
          }
-         if (s.alt_sfx_idx >= 0) {
-             play_clip(s.alt_sfx_idx, vol_q8, false);
+         int asidx = resolve_entity_alt_sfx_idx(s);
+         if (asidx >= 0) {
+             play_clip(asidx, vol_q8, false);
              return;
          }
          play_clip(g_sfx_tap, 185, false);
@@ -2379,12 +2418,12 @@ jobs:
                  if (!(ss >> s.scale) || s.scale <= 0.0f) s.scale = 1.0f;
                  if (ss >> dr) { s.draggable = (dr != 0); s.blu_fixed_static = (dr == 0); } else s.draggable = true;
                  if (ss >> tp) s.tappable = (tp != 0);  else s.tappable = true;
-                 if (ss >> sfx_rel) s.sfx_idx = get_or_load_wav(sfx_rel);
-                 if (ss >> alt_rel) s.alt_tex_idx = get_or_load_texture(alt_rel);
+                 if (ss >> sfx_rel && sfx_rel != "-") s.sfx_rel_lazy = sfx_rel;
+                 if (ss >> alt_rel && alt_rel != "-") s.alt_tex_idx = get_or_load_texture(alt_rel);
                  if (!(ss >> s.z_layer)) s.z_layer = s.draggable ? 12 : 6;
                  if (ss >> food_flag) s.is_food = (food_flag != 0);
                  else if (s.id.find("food_") != std::string::npos) s.is_food = true;
-                 if (ss >> alt_sfx_rel) s.alt_sfx_idx = get_or_load_wav(alt_sfx_rel);
+                 if (ss >> alt_sfx_rel && alt_sfx_rel != "-") s.alt_sfx_rel_lazy = alt_sfx_rel;
                  s.png_rel = rel;
                  s.tex_idx = get_or_load_texture(rel);
                  s.home_x = s.x; s.home_y = s.y;
@@ -2398,14 +2437,14 @@ jobs:
                  ss >> s.id >> rel >> s.x >> s.y >> s.scale >> spawn_rel;
                  s.png_rel = rel;
                  if (s.scale <= 0.0f) s.scale = 1.0f;
-                 if (ss >> sfx_rel) s.sfx_idx = get_or_load_wav(sfx_rel);
+                 if (ss >> sfx_rel && sfx_rel != "-") s.sfx_rel_lazy = sfx_rel;
                  if (ss >> food_flag) s.spawn_is_food = (food_flag != 0);
                  if (!(ss >> s.z_layer)) s.z_layer = 9;
                  s.tex_idx = get_or_load_texture(rel);
                  s.home_x = s.x; s.home_y = s.y;
                  if (!spawn_rel.empty() && spawn_rel != "-") {
                      s.spawn_png_rel = spawn_rel;
-                     s.spawn_tex_idx = get_or_load_texture(spawn_rel);
+                     // Defer spawn_tex_idx PNG decode until player taps this spawner (saves ~120 decodes in Supermarket!)
                  }
                  s.world_space = true;
                  s.draggable = false;
@@ -2433,12 +2472,21 @@ jobs:
                  int idx = find_entity_idx(uid);
                  if (idx >= 0) {
                      for (const auto& t : split_csv(csv)) add_unique_tag(g_sprites[idx].tags, t);
-                     if (has_tag(g_sprites[idx].tags, "food")) g_sprites[idx].is_food = true;
+                     if (has_tag(g_sprites[idx].tags, "food") || has_tag(g_sprites[idx].tags, "propaction_eat")) {
+                         g_sprites[idx].is_food = true;
+                         add_unique_tag(g_sprites[idx].tags, "food");
+                     }
                  }
              } else if (cmd == "spawn_tags") {
                  std::string uid, csv; ss >> uid >> csv;
                  int idx = find_entity_idx(uid);
-                 if (idx >= 0) g_sprites[idx].spawn_tags = split_csv(csv);
+                 if (idx >= 0) {
+                     g_sprites[idx].spawn_tags = split_csv(csv);
+                     if (has_tag(g_sprites[idx].spawn_tags, "food") || has_tag(g_sprites[idx].spawn_tags, "propaction_eat")) {
+                         g_sprites[idx].spawn_is_food = true;
+                         add_unique_tag(g_sprites[idx].spawn_tags, "food");
+                     }
+                 }
              } else if (cmd == "foley_pool") {
                  std::string uid, tok;
                  ss >> uid;
@@ -3045,7 +3093,8 @@ jobs:
          }
 
          if (s.is_hanging_fruit && !s.fruit_dropped) {
-             int ftex = (s.spawn_tex_idx >= 0) ? s.spawn_tex_idx : s.tex_idx;
+             int lazy_stex = ensure_spawn_texture_loaded(s);
+             int ftex = (lazy_stex >= 0) ? lazy_stex : s.tex_idx;
              std::string frel = !s.spawn_png_rel.empty() ? s.spawn_png_rel : s.png_rel;
              if (ftex >= 0 && g_sprites.size() < 120) {
                  float fx = s.x, fy = s.y + 4.0f, fsc = s.scale;
@@ -3268,7 +3317,8 @@ jobs:
                  uint32_t h = 0;
                  for (char c : ent.id) h = h * 31u + (unsigned char)c;
                  uint32_t pitch = kScalePitches[(h + (unsigned)(mg.state_i++)) % 8];
-                 play_clip((ent.sfx_idx >= 0) ? ent.sfx_idx : g_sfx_tap, 240, false, pitch);
+                 int inst_sfx = resolve_entity_sfx_idx(ent);
+                 play_clip((inst_sfx >= 0) ? inst_sfx : g_sfx_tap, 240, false, pitch);
                  ent.bounce_t = 0.32f;
                  if (entity_matches_kw(ent, {"xylophone"})) {
                      bool any_unfrozen = false;
@@ -3807,7 +3857,7 @@ jobs:
                  }
 
                  // 5e. Crayon / Pen / Chalk -> Colorable Prop
-                 if (s_is_crayon && !tgt.has_filler && tgt.spawn_tex_idx < 0) {
+                 if (s_is_crayon && !tgt.has_filler && !tgt.is_spawner_entity()) {
                      tgt.tint_rgb = kCrayonTints[(g_frame_tick / 3u) % 5u];
                      tgt.bounce_t = 0.28f;
                      play_clip((g_sfx_paint >= 0) ? g_sfx_paint : g_sfx_tap, 220);
@@ -4835,7 +4885,46 @@ jobs:
              int pidx = find_entity_idx(s.cargo_parent_uid);
              if (pidx >= 0) return g_sprites[pidx].z_layer + 1;
          }
+         if (is_gating_or_door_entity(s) && is_door_currently_open(s)) {
+             // Open fridge/cupboard/shed door drops behind exposed interior shelves/tools while staying above room_bg & z=8 cabinet bodies!
+             return 9;
+         }
+         if (!s.gate_door_uid.empty() && !s.gate_freed) {
+             // Visible interior shelves, spawners (z=9) & props inside an open door render cleanly in front of open door/shed interior (z=9)!
+             return std::max(s.z_layer, 11);
+         }
          return s.z_layer;
+     }
+
+     static bool entity_opaque_near_screen_pt(const SpriteEntity& s, int use_tex, float sx, float sy, float sc, int tx, int ty, int rad_px = 4) {
+         if (use_tex < 0 || use_tex >= (int)g_textures.size() || sc <= 1e-4f) return false;
+         const TextureRGBA& t = g_textures[use_tex];
+         const MipLevel& m = t.mips[0];
+         if (m.w <= 0 || m.h <= 0 || m.px.empty()) return false;
+         if (t.is_opaque) return true;
+         const float inv_sc = 1.0f / sc;
+         const bool has_rot = (std::fabs(s.tilt_angle_deg) > 1.0f);
+         float cs = 1.0f, sn = 0.0f;
+         if (has_rot) {
+             float rad = s.tilt_angle_deg * (3.14159265f / 180.0f);
+             cs = std::cos(rad);
+             sn = std::sin(rad);
+         }
+         for (int oy = -rad_px; oy <= rad_px; oy += 2) {
+             for (int ox = -rad_px; ox <= rad_px; ox += 2) {
+                 float dx = ((float)(tx + ox) - sx);
+                 float dy = ((float)(ty + oy) - sy);
+                 float lx = has_rot ? ((dx * cs + dy * sn) * inv_sc + 0.5f * (float)m.w) : (dx * inv_sc + 0.5f * (float)m.w);
+                 float ly = has_rot ? ((-dx * sn + dy * cs) * inv_sc + 0.5f * (float)m.h) : (dy * inv_sc + 0.5f * (float)m.h);
+                 int ix = (int)std::floor(lx);
+                 int iy = (int)std::floor(ly);
+                 if ((unsigned)ix < (unsigned)m.w && (unsigned)iy < (unsigned)m.h) {
+                     int sx_i = s.flip_x ? (m.w - 1 - ix) : ix;
+                     if ((m.px[(size_t)iy * (size_t)m.w + (size_t)sx_i] >> 24) > 16u) return true;
+                 }
+             }
+         }
+         return false;
      }
 
      static void run_hub_or_room_mode(int tx, int ty, bool touch_down, bool just_pressed, bool just_released, uint16_t joy_now, uint16_t joy_pressed) {
@@ -4957,43 +5046,60 @@ jobs:
 
              g_idle_vo_cooldown = std::max(g_idle_vo_cooldown, 2100); // 35s quiet window after any player touch!
 
-             // Small-prop priority: if a small holdable item (cup, pitcher, food, ball, tool) is directly under the stylus,
-             // don't let an overlapping standing character or large wagon steal the touch!
+             // Priority touch pass: small holdable items (<=56px) AND newly exposed interior items/spawners inside open doors
+             // win cleanly over overlapping standing characters, large vehicles, or open door wings!
              int preferred_small_idx = -1;
              float best_small_d2 = 1e9f;
              for (int oi = (int)draw_order.size() - 1; oi >= 0; --oi) {
                  int c_idx = draw_order[oi];
                  SpriteEntity& cs = g_sprites[c_idx];
-                 if (!cs.draggable || cs.id.rfind("char_", 0) == 0 || is_vehicle_entity(cs)) continue;
+                 if (cs.id.rfind("char_", 0) == 0 || is_vehicle_entity(cs)) continue;
+                 const bool is_exposed_gated = (!cs.gate_door_uid.empty() && !cs.gate_freed && (cs.draggable || cs.is_spawner_entity() || cs.tappable));
+                 if (!cs.draggable && !is_exposed_gated) continue;
                  int ut = resolve_active_entity_texture(cs);
                  if (ut < 0 || ut >= (int)g_textures.size()) continue;
                  float csc = entity_effective_scale(cs);
                  float dw = g_textures[ut].w() * csc, dh = g_textures[ut].h() * csc;
-                 if (dw > 56.0f || dh > 56.0f) continue;
+                 if (!is_exposed_gated && (dw > 56.0f || dh > 56.0f)) continue;
                  float csx = (cs.x + cs.tilt_offset_x) - (cs.world_space ? g_cam_x : 0.0f);
                  float csy = cs.y + cs.anim_offset_y;
                  float chw = std::max(13.0f, dw * 0.5f), chh = std::max(13.0f, dh * 0.5f);
                  if (tx >= csx - chw && tx <= csx + chw && ty >= csy - chh && ty <= csy + chh) {
+                     if ((dw > 48.0f || dh > 48.0f) && !entity_opaque_near_screen_pt(cs, ut, csx, csy, csc, tx, ty, 5)) continue;
                      float d2 = (tx - csx) * (tx - csx) + (ty - csy) * (ty - csy);
                      if (d2 < best_small_d2) { best_small_d2 = d2; preferred_small_idx = c_idx; }
                  }
              }
 
-             for (int oi = (int)draw_order.size() - 1; oi >= 0; --oi) {
-                 int idx = (preferred_small_idx >= 0) ? preferred_small_idx : draw_order[oi];
-                 if (preferred_small_idx >= 0) preferred_small_idx = -2;
+             const int total_pick_steps = (int)draw_order.size() + ((preferred_small_idx >= 0) ? 1 : 0);
+             for (int step_i = 0; step_i < total_pick_steps; ++step_i) {
+                 int idx = -1;
+                 if (preferred_small_idx >= 0 && step_i == 0) {
+                     idx = preferred_small_idx;
+                 } else {
+                     int oi = (int)draw_order.size() - 1 - (step_i - ((preferred_small_idx >= 0) ? 1 : 0));
+                     if (oi < 0) break;
+                     idx = draw_order[oi];
+                     if (idx == preferred_small_idx) continue;
+                 }
                  SpriteEntity& s = g_sprites[idx];
                  if (!s.draggable && !s.tappable && s.target_scene.empty()) continue;
                  int use_tex = resolve_active_entity_texture(s);
                  if (use_tex < 0 || use_tex >= (int)g_textures.size()) continue;
                  const TextureRGBA& t = g_textures[use_tex];
                  float sc = entity_effective_scale(s);
-                 float hw = std::max(14.0f, (t.w() * sc) * 0.5f);
-                 float hh = std::max(14.0f, (t.h() * sc) * 0.5f);
+                 float dw_s = t.w() * sc, dh_s = t.h() * sc;
+                 float hw = std::max(14.0f, dw_s * 0.5f);
+                 float hh = std::max(14.0f, dh_s * 0.5f);
                  float sx = (s.x + s.tilt_offset_x) - (s.world_space ? g_cam_x : 0.0f);
                  float sy = s.y + s.anim_offset_y;
 
                  if (tx >= sx - hw && tx <= sx + hw && ty >= sy - hh && ty <= sy + hh) {
+                     const bool is_open_door = (is_gating_or_door_entity(s) && is_door_currently_open(s));
+                     if ((is_open_door || (!s.draggable && !s.is_spawner_entity() && (dw_s > 56.0f || dh_s > 56.0f))) &&
+                         !entity_opaque_near_screen_pt(s, use_tex, sx, sy, sc, tx, ty, 5)) {
+                         continue;
+                     }
                      bool is_char = (s.id.rfind("char_", 0) == 0);
                      if (s.tappable) s.bounce_t = 0.35f;
 
@@ -5002,19 +5108,26 @@ jobs:
                          break;
                      }
 
+                     const bool closing_switch_door = (!s.switch_rels.empty() && !s.draggable &&
+                                                       ((s.switch_idx + 1) % (int)s.switch_rels.size()) == 0 &&
+                                                       (!s.drop_foley_pool_rels.empty() || !s.alt_sfx_rel_lazy.empty() || s.alt_sfx_idx >= 0));
                      if (s.alt_tex_idx >= 0 && !s.draggable && s.switch_rels.empty()) {
                          s.alt_state = !s.alt_state;
-                         if (!s.alt_state && s.alt_sfx_idx >= 0) play_clip(s.alt_sfx_idx, 235);
+                         int asidx = resolve_entity_alt_sfx_idx(s);
+                         if (!s.alt_state && asidx >= 0) play_clip(asidx, 235);
                          else play_entity_foley(s, 235, false);
-                     } else if (s.spawn_tex_idx >= 0 && !s.draggable && !s.spawn_foley_pool_rels.empty()) {
+                     } else if (closing_switch_door) {
+                         play_entity_drop_foley(s, 235);
+                     } else if (s.is_spawner_entity() && !s.draggable && !s.spawn_foley_pool_rels.empty()) {
                          int sf_idx = pick_pool_clip_idx(s.spawn_foley_pool_rels, s.last_spawn_foley_idx);
                          play_clip((sf_idx >= 0) ? sf_idx : g_sfx_tap, 235);
                      } else {
                          play_entity_foley(s, 235, is_char);
                      }
 
-                     if (s.spawn_tex_idx >= 0 && !s.draggable) {
-                         if ((g_frame_tick - s.last_spawn_tick) >= 18u) {
+                     if (s.is_spawner_entity() && !s.draggable) {
+                         int sp_t = ensure_spawn_texture_loaded(s);
+                         if (sp_t >= 0 && (g_frame_tick - s.last_spawn_tick) >= 18u) {
                              s.last_spawn_tick = g_frame_tick;
                              int spawned_cnt = 0;
                              for (const auto& ex : g_sprites) if (ex.id.rfind("spawned_", 0) == 0) ++spawned_cnt;
@@ -5022,7 +5135,7 @@ jobs:
                                  SpriteEntity sp;
                                  sp.id = "spawned_" + s.id + "_" + std::to_string(++s.spawn_seq);
                                  sp.png_rel = s.spawn_png_rel;
-                                 sp.tex_idx = s.spawn_tex_idx;
+                                 sp.tex_idx = sp_t;
                                  sp.x = std::min(g_room_w - 16.0f, std::max(16.0f, (float)tx + g_cam_x));
                                  sp.y = std::min((float)SCREEN_H - 14.0f, std::max(28.0f, (float)ty));
                                  sp.home_x = sp.x; sp.home_y = sp.y;
@@ -5035,11 +5148,12 @@ jobs:
                                  sp.is_food = s.spawn_is_food;
                                  sp.tags = s.spawn_tags;
                                  sp.foley_pool_rels = !s.spawn_foley_pool_rels.empty() ? s.spawn_foley_pool_rels : s.foley_pool_rels;
+                                 sp.sfx_rel_lazy = s.sfx_rel_lazy;
                                  sp.sfx_idx = s.sfx_idx;
                                  sp.z_layer = 14;
                                  sp.bounce_t = 0.30f;
                                  classify_entity_item_families(sp);
-                                 if (sp.is_food || has_tag(sp.tags, "food")) {
+                                 if (sp.is_food || has_tag(sp.tags, "food") || has_tag(sp.tags, "propaction_eat")) {
                                      sp.is_food = true;
                                      add_unique_tag(sp.tags, "food");
                                  }
@@ -5542,7 +5656,7 @@ jobs:
      RETRO_API void retro_get_system_info(retro_system_info* info) {
          std::memset(info, 0, sizeof(*info));
          info->library_name = "Bluey LeapsterGS";
-         info->library_version = "5.0-vr5";
+         info->library_version = "5.2-vr5";
          info->valid_extensions = "blu";
          info->need_fullpath = true;
          info->block_extract = false;
@@ -5737,7 +5851,7 @@ jobs:
      systemid = "bluey_leapstergs"
      license = "Custom"
      permissions = ""
-     display_version = "5.0-vr5"
+     display_version = "5.2-vr5"
      supports_no_game = "false"
      INFO_EOF
 
@@ -5888,7 +6002,7 @@ jobs:
     if: always()
     uses: actions/upload-artifact@v4
     with:
-      name: bluey_libretro_leapstergs_vr5_v5_0
+      name: bluey_libretro_leapstergs_vr5_v5_2
       path: |
         bluey_libretro.so
         bluey_libretro.info
